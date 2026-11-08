@@ -1,0 +1,1578 @@
+# NPPE1-26T3-DLGenAI — Notebook Evolution, Changes, Rationale, and `0.40685` Post-Mortem
+This document records the complete engineering history before and through today's `0.40685` submission:
+1. What each earlier notebook ([1-notebook-0.40score.txt](file://./workspace), [2-notebook-0.39score.ipynb](file://./workspace), [train_v3.py](file://./workspace), and the uploaded pre-fix `nppe1_v4_solution.ipynb`) actually did.
+2. Which exact findings and bugs forced each change implemented in [train_v4.py](file://./workspace) / [nppe1_v4_solution.ipynb](file://./workspace).
+3. What happened during the 7-hour Kaggle run (`OOF = 0.5341` vs `LB = 0.40685`), and what post-run forensic checks ruled out vs. what remains unresolved.
+---
+## 1. Score History Across All Runs
+| Run | Source | Backbone & Training Setup | Validation / OOF Macro-F1 | Kaggle Public LB | Key Outcome / Bottleneck |
+|---|---|---|---|---|---|
+| **Run 1** | [1-notebook-0.40score.txt](file://./workspace) | `MultiScaleSEResNet` (`depth=34`, `23.06M` params), 45 ep, `bs=64`, `lr=1e-3`, `Cutout` (`p=0.30`) | `0.4624` printed *(unbiased Fold 0 `VAL[256]` = `0.4146`)* | **`0.40`** | Severe overfitting (`train loss ~0.75–0.78`, `val loss ~3.46–3.68`) + destructive Cutout + optimistic per-epoch `alpha` selection |
+| **Run 2** | [2-notebook-0.39score.ipynb](file://./workspace) | `ResNet18DualPool` (`11.20M` params), 30 ep, `bs=32`, `lr=3e-4`, no Cutout, 20-way only | `0.4409` raw / `0.4508` calibrated | **`0.39`** | Undertrained (`30` epochs, `lr=3e-4`), aggressive `7×7 s=2 + MaxPool` stem, non-nested OOF calibration |
+| **Run 3** | [train_v3.py](file://./workspace) / [make_notebook_v3.py](file://./workspace) | `SurfaceNet` (ResNet-18 + SE + 10-way `cond_head`), 80 ep, `MixUp` (`p=0.5`), `ema=0.999` | — *(bugged run)* | **`0.36`** | `float32` mean saturation bug (`~0.3037` collapsed stats) + **inverted `fuse_condition` polarity** |
+| **Pre-fix v4** | Uploaded `nppe1_v4_solution.ipynb` *(before edits)* | `SurfaceNet` (`depth=18`), 130 ep, `rrc(0.55)`, RandAugment, RandomErasing, CutMix + MixUp (`0.60`), optional SimCLR (`use_ssl=False`) | *Not run on Kaggle* | *Fixed before running* | Inherited `float32` mean overflow + inverted `fuse()` polarity + defect-destroying augmentations + slow CPU PIL DataLoader |
+| **Run 4 (`v4_fixed`)** | [train_v4.py](file://./workspace) / [nppe1_v4_solution.ipynb](file://./workspace) | `SEResNet34CBAM` (5/5 folds, `24.26M`) + `SEConvNeXtBN` (3/5 folds, `13.44M`), `120` ep (`time_budget_min=420`) | **`0.5341`** blended+fused (`0.5094` / `0.5090` base) | **`0.40685`** | Fixed normalization/head/augmentations, hit `420 min` budget on single GPU; **`-0.127` OOF-to-LB collapse** |
+---
+## 2. Detailed Findings That Forced Changes Before Run 4
+### Finding 1 — `float32` Mean/Std Overflow (`train_v3.py` & Pre-Fix v4)
+- **What the old code did:** Both [train_v3.py](file://./workspace) (`X_train[::...].astype(np.float32) / 255.0; .mean(0)`) and the uploaded pre-fix v4 notebook (`X_train[:: max(1, len(X_train) // 1500)].astype(np.float32) / 255.0`) accumulated tens of millions of RGB pixel values directly in `float32`.
+- **Why it broke:** A single `float32` mantissa has ~7 decimal digits (`2^24 ≈ 1.67e7`). Summing `~75M` pixels (`1500 × 224 × 224`) in `float32` loses low-order additions once the running sum passes `~1.67e7`, collapsing channel means and stds (to `[0.3037, 0.3037, 0.3037]` in v3 logs / `[0.2024, 0.2024, 0.2024]` in initial v4).
+- **What we implemented in [train_v4.py](file://./workspace):** Chunked `np.float64` sum and sum-of-squares accumulation (`chunk = X_train_np[s:s+512].astype(np.float64) / 255.0`), verified to produce exact dataset statistics:
+  - `mean (float64): [0.5481, 0.5037, 0.4518]`
+  - `std: [0.2106, 0.2011, 0.2083]`
+### Finding 2 — Inverted Condition-Head Polarity (`train_v3.py` & Pre-Fix v4)
+- **Dataset ground truth ([classes.csv](file://./workspace)):**
+  - Even label `2*m` (`0, 2, 4, ..., 18`) = **`defect`**
+  - Odd label `2*m + 1` (`1, 3, 5, ..., 19`) = **`no_defect`**
+- **What the old code did:**
+  - In [train_v3.py](file://./workspace) (`ta = (y_a % 2).float()`) and pre-fix v4 (`(ya % 2).float()`), the 10-way condition head was trained so target **`1.0` = `no_defect` (odd)** and **`0.0` = `defect` (even)**.
+  - Yet in [fuse_condition](file://./workspace) and pre-fix v4 `fuse()`, both stacked `[pm * cp, pm * (1.0 - cp)]`, placing `cp = P(no_defect)` into **slot `0` (`defect`)** and `1 - cp = P(defect)` into **slot `1` (`no_defect`)** — actively flipping condition probabilities upside down!
+
+
+
+convo ---
+
+Time
+#
+Log Message
+7.8s	0	0.00s - Debugger warning: It seems that frozen modules are being used, which may
+7.8s	1	0.00s - make the debugger miss breakpoints. Please pass -Xfrozen_modules=off
+7.8s	2	0.00s - to python to disable frozen modules.
+7.8s	3	0.00s - Note: Debugging will proceed. Set PYDEVD_DISABLE_FILE_VALIDATION=1 to disable this validation.
+8.3s	4	0.00s - Debugger warning: It seems that frozen modules are being used, which may
+8.3s	5	0.00s - make the debugger miss breakpoints. Please pass -Xfrozen_modules=off
+8.3s	6	0.00s - to python to disable frozen modules.
+8.3s	7	0.00s - Note: Debugging will proceed. Set PYDEVD_DISABLE_FILE_VALIDATION=1 to disable this validation.
+17.8s	8	device: cuda | debug: False | run_tag: v4_fixed
+17.8s	9	gpu[0]: Tesla T4 (15.6 GB)
+17.8s	10	gpu[1]: Tesla T4 (15.6 GB)
+17.9s	11	train 9908  test 3325  classes 20
+17.9s	12	class counts: [499, 456, 550, 467, 609, 420, 538, 474, 621, 442, 495, 532, 550, 519, 455, 385, 486, 437, 484, 489]
+17.9s	13	run dir: /kaggle/working/v4_fixed
+17.9s	14	fold sizes: [1982, 1982, 1982, 1981, 1981]
+17.9s	15	loading train ...
+33.8s	16	  loaded 3000 / 9908
+48.9s	17	  loaded 6000 / 9908
+64.4s	18	  loaded 9000 / 9908
+69.4s	19	loading test ...
+81.4s	20	  loaded 3000 / 3325
+82.8s	21	loaded in 64.7s | train (9908, 3, 224, 224) | test (3325, 3, 224, 224)
+94.9s	22	mean (float64): [0.5481, 0.5037, 0.4518] std: [0.2106, 0.2011, 0.2083]
+95.5s	23	X_train cached on GPU VRAM (1.49 GB, free 14.0 GB)
+95.8s	24	
+95.8s	25	========================================================================
+95.8s	26	[seresnet34] FOLD 0  train=7926  val=1982  (elapsed 0.0m)
+95.8s	27	========================================================================
+96.6s	28	params 24.26M
+136.6s	29	seresnet34 f0 ep 01/120 loss 4.0193 val_f1 0.0586 lr 4.80e-04 35.2s *
+163.6s	30	seresnet34 f0 ep 02/120 loss 3.8321 val_f1 0.0985 lr 7.20e-04 26.9s *
+192.0s	31	seresnet34 f0 ep 03/120 loss 3.6912 val_f1 0.1205 lr 9.60e-04 28.4s *
+220.8s	32	seresnet34 f0 ep 04/120 loss 3.6055 val_f1 0.0899 lr 1.20e-03 28.8s
+248.3s	33	seresnet34 f0 ep 05/120 loss 3.5140 val_f1 0.1060 lr 1.20e-03 27.5s
+304.5s	34	seresnet34 f0 ep 07/120 loss 3.2470 val_f1 0.1337 lr 1.20e-03 28.3s *
+332.4s	35	seresnet34 f0 ep 08/120 loss 3.1386 val_f1 0.1859 lr 1.20e-03 28.0s *
+360.3s	36	seresnet34 f0 ep 09/120 loss 3.1330 val_f1 0.2000 lr 1.20e-03 27.9s *
+388.4s	37	seresnet34 f0 ep 10/120 loss 3.0594 val_f1 0.2256 lr 1.19e-03 28.1s *
+416.6s	38	seresnet34 f0 ep 11/120 loss 3.0342 val_f1 0.2524 lr 1.19e-03 28.2s *
+444.6s	39	seresnet34 f0 ep 12/120 loss 2.9401 val_f1 0.2698 lr 1.19e-03 28.0s *
+472.9s	40	seresnet34 f0 ep 13/120 loss 2.8555 val_f1 0.3268 lr 1.19e-03 28.3s *
+500.9s	41	seresnet34 f0 ep 14/120 loss 2.8165 val_f1 0.3314 lr 1.18e-03 28.0s *
+528.8s	42	seresnet34 f0 ep 15/120 loss 2.7749 val_f1 0.3490 lr 1.18e-03 27.9s *
+557.1s	43	seresnet34 f0 ep 16/120 loss 2.6818 val_f1 0.3763 lr 1.17e-03 28.3s *
+613.2s	44	seresnet34 f0 ep 18/120 loss 2.5643 val_f1 0.4015 lr 1.16e-03 27.9s *
+641.2s	45	seresnet34 f0 ep 19/120 loss 2.5247 val_f1 0.4135 lr 1.16e-03 28.0s *
+669.3s	46	seresnet34 f0 ep 20/120 loss 2.4822 val_f1 0.4246 lr 1.15e-03 28.1s *
+725.4s	47	seresnet34 f0 ep 22/120 loss 2.4002 val_f1 0.4353 lr 1.14e-03 28.0s *
+753.5s	48	seresnet34 f0 ep 23/120 loss 2.4111 val_f1 0.4473 lr 1.13e-03 28.1s *
+782.0s	49	seresnet34 f0 ep 24/120 loss 2.3427 val_f1 0.4537 lr 1.12e-03 28.4s *
+809.9s	50	seresnet34 f0 ep 25/120 loss 2.3496 val_f1 0.4570 lr 1.11e-03 28.0s *
+837.9s	51	seresnet34 f0 ep 26/120 loss 2.2113 val_f1 0.4579 lr 1.10e-03 28.0s *
+866.1s	52	seresnet34 f0 ep 27/120 loss 2.1426 val_f1 0.4607 lr 1.09e-03 28.2s *
+894.3s	53	seresnet34 f0 ep 28/120 loss 2.2319 val_f1 0.4648 lr 1.09e-03 28.2s *
+950.2s	54	seresnet34 f0 ep 30/120 loss 2.0230 val_f1 0.4874 lr 1.07e-03 28.0s *
+1006.6s	55	seresnet34 f0 ep 32/120 loss 1.9642 val_f1 0.4876 lr 1.04e-03 28.3s *
+1090.8s	56	seresnet34 f0 ep 35/120 loss 1.8943 val_f1 0.4933 lr 1.01e-03 28.3s *
+1175.1s	57	seresnet34 f0 ep 38/120 loss 1.7671 val_f1 0.4975 lr 9.72e-04 28.2s *
+1231.3s	58	seresnet34 f0 ep 40/120 loss 1.6636 val_f1 0.5007 lr 9.46e-04 28.2s *
+1315.8s	59	seresnet34 f0 ep 43/120 loss 1.6038 val_f1 0.5009 lr 9.05e-04 28.3s *
+1371.7s	60	seresnet34 f0 ep 45/120 loss 1.6415 val_f1 0.4958 lr 8.76e-04 27.9s
+1399.8s	61	seresnet34 f0 ep 46/120 loss 1.6052 val_f1 0.5032 lr 8.61e-04 28.1s *
+1512.4s	62	seresnet34 f0 ep 50/120 loss 1.4954 val_f1 0.4983 lr 8.01e-04 28.3s
+1596.9s	63	seresnet34 f0 ep 53/120 loss 1.2547 val_f1 0.5039 lr 7.54e-04 28.5s *
+1652.8s	64	seresnet34 f0 ep 55/120 loss 1.3860 val_f1 0.4998 lr 7.22e-04 28.0s
+1737.3s	65	seresnet34 f0 ep 58/120 loss 1.2879 val_f1 0.5042 lr 6.74e-04 27.8s *
+1793.8s	66	seresnet34 f0 ep 60/120 loss 1.2783 val_f1 0.5013 lr 6.41e-04 28.3s
+1878.0s	67	seresnet34 f0 ep 63/120 loss 1.2926 val_f1 0.5070 lr 5.92e-04 28.3s *
+1934.0s	68	seresnet34 f0 ep 65/120 loss 1.0551 val_f1 0.4967 lr 5.59e-04 28.0s
+2075.0s	69	seresnet34 f0 ep 70/120 loss 1.2694 val_f1 0.4946 lr 4.78e-04 28.2s
+2215.2s	70	seresnet34 f0 ep 75/120 loss 0.8895 val_f1 0.4847 lr 3.99e-04 27.8s
+2356.2s	71	seresnet34 f0 ep 80/120 loss 1.0240 val_f1 0.4893 lr 3.24e-04 28.2s
+2496.4s	72	seresnet34 f0 ep 85/120 loss 1.0518 val_f1 0.4909 lr 2.54e-04 28.1s
+2636.8s	73	seresnet34 f0 ep 90/120 loss 1.0350 val_f1 0.5001 lr 1.90e-04 28.1s
+2777.3s	74	seresnet34 f0 ep 95/120 loss 0.8989 val_f1 0.5002 lr 1.35e-04 28.1s
+2917.6s	75	seresnet34 f0 ep 100/120 loss 0.5626 val_f1 0.4987 lr 8.73e-05 28.1s
+3057.8s	76	seresnet34 f0 ep 105/120 loss 0.5525 val_f1 0.5064 lr 4.97e-05 28.0s
+3197.7s	77	seresnet34 f0 ep 110/120 loss 0.5452 val_f1 0.4970 lr 2.22e-05 28.0s
+3337.8s	78	seresnet34 f0 ep 115/120 loss 0.5444 val_f1 0.4955 lr 5.59e-06 28.0s
+3365.9s	79	seresnet34 f0 ep 116/120 loss 0.5391 val_f1 0.4958 lr 3.58e-06 28.1s
+3394.0s	80	seresnet34 f0 ep 117/120 loss 0.5375 val_f1 0.4974 lr 2.01e-06 28.1s
+3421.9s	81	seresnet34 f0 ep 118/120 loss 0.5417 val_f1 0.4957 lr 1.00e-06 28.0s
+3449.8s	82	seresnet34 f0 ep 119/120 loss 0.5454 val_f1 0.4966 lr 1.00e-06 27.9s
+3477.8s	83	seresnet34 f0 ep 120/120 loss 0.5390 val_f1 0.4972 lr 1.00e-06 27.9s
+3479.8s	84	seresnet34 f0: best ep 63 val 0.5070; 8-view TTA ...
+3518.0s	85	seresnet34 f0: TTA val 0.5030 (56.9 min)
+3518.3s	86	
+3518.3s	87	========================================================================
+3518.3s	88	[seresnet34] FOLD 1  train=7926  val=1982  (elapsed 57.0m)
+3518.3s	89	========================================================================
+3518.9s	90	params 24.26M
+3546.9s	91	seresnet34 f1 ep 01/120 loss 4.0167 val_f1 0.0716 lr 4.80e-04 28.0s *
+3575.0s	92	seresnet34 f1 ep 02/120 loss 3.8162 val_f1 0.0967 lr 7.20e-04 28.1s *
+3603.1s	93	seresnet34 f1 ep 03/120 loss 3.6585 val_f1 0.1299 lr 9.60e-04 28.0s *
+3631.1s	94	seresnet34 f1 ep 04/120 loss 3.5417 val_f1 0.1139 lr 1.20e-03 28.0s
+3659.1s	95	seresnet34 f1 ep 05/120 loss 3.4338 val_f1 0.1027 lr 1.20e-03 28.0s
+3771.1s	96	seresnet34 f1 ep 09/120 loss 3.0911 val_f1 0.1670 lr 1.20e-03 28.0s *
+3799.1s	97	seresnet34 f1 ep 10/120 loss 2.9930 val_f1 0.2553 lr 1.19e-03 28.0s *
+3827.1s	98	seresnet34 f1 ep 11/120 loss 2.9145 val_f1 0.2877 lr 1.19e-03 28.0s *
+3855.2s	99	seresnet34 f1 ep 12/120 loss 2.8704 val_f1 0.2975 lr 1.19e-03 28.1s *
+3883.3s	100	seresnet34 f1 ep 13/120 loss 2.8239 val_f1 0.3336 lr 1.19e-03 28.1s *
+3911.4s	101	seresnet34 f1 ep 14/120 loss 2.7793 val_f1 0.3619 lr 1.18e-03 28.1s *
+3939.6s	102	seresnet34 f1 ep 15/120 loss 2.7616 val_f1 0.3737 lr 1.18e-03 28.2s *
+3995.8s	103	seresnet34 f1 ep 17/120 loss 2.5731 val_f1 0.4023 lr 1.17e-03 28.1s *
+4023.9s	104	seresnet34 f1 ep 18/120 loss 2.5176 val_f1 0.4129 lr 1.16e-03 28.1s *
+4052.0s	105	seresnet34 f1 ep 19/120 loss 2.5144 val_f1 0.4146 lr 1.16e-03 28.1s *
+4080.1s	106	seresnet34 f1 ep 20/120 loss 2.4199 val_f1 0.4189 lr 1.15e-03 28.1s *
+4108.1s	107	seresnet34 f1 ep 21/120 loss 2.4099 val_f1 0.4261 lr 1.14e-03 28.1s *
+4164.3s	108	seresnet34 f1 ep 23/120 loss 2.2905 val_f1 0.4382 lr 1.13e-03 28.1s *
+4192.4s	109	seresnet34 f1 ep 24/120 loss 2.1961 val_f1 0.4604 lr 1.12e-03 28.1s *
+4220.5s	110	seresnet34 f1 ep 25/120 loss 2.1717 val_f1 0.4605 lr 1.11e-03 28.1s *
+4248.7s	111	seresnet34 f1 ep 26/120 loss 2.0908 val_f1 0.4606 lr 1.10e-03 28.2s *
+4276.9s	112	seresnet34 f1 ep 27/120 loss 2.0522 val_f1 0.4790 lr 1.09e-03 28.2s *
+4361.2s	113	seresnet34 f1 ep 30/120 loss 2.0411 val_f1 0.4557 lr 1.07e-03 28.1s
+4389.4s	114	seresnet34 f1 ep 31/120 loss 2.0153 val_f1 0.4794 lr 1.05e-03 28.2s *
+4417.6s	115	seresnet34 f1 ep 32/120 loss 1.9780 val_f1 0.4826 lr 1.04e-03 28.2s *
+4445.8s	116	seresnet34 f1 ep 33/120 loss 1.8361 val_f1 0.4836 lr 1.03e-03 28.2s *
+4474.0s	117	seresnet34 f1 ep 34/120 loss 1.8432 val_f1 0.4883 lr 1.02e-03 28.2s *
+4502.2s	118	seresnet34 f1 ep 35/120 loss 1.7863 val_f1 0.4855 lr 1.01e-03 28.1s
+4530.3s	119	seresnet34 f1 ep 36/120 loss 1.7129 val_f1 0.4934 lr 9.97e-04 28.1s *
+4642.4s	120	seresnet34 f1 ep 40/120 loss 1.6793 val_f1 0.4760 lr 9.46e-04 27.9s
+4754.4s	121	seresnet34 f1 ep 44/120 loss 1.4427 val_f1 0.4978 lr 8.90e-04 28.1s *
+4782.4s	122	seresnet34 f1 ep 45/120 loss 1.6302 val_f1 0.4880 lr 8.76e-04 28.0s
+4810.5s	123	seresnet34 f1 ep 46/120 loss 1.5499 val_f1 0.5003 lr 8.61e-04 28.1s *
+4922.7s	124	seresnet34 f1 ep 50/120 loss 1.3612 val_f1 0.5055 lr 8.01e-04 28.1s *
+5062.9s	125	seresnet34 f1 ep 55/120 loss 1.3354 val_f1 0.4970 lr 7.22e-04 28.1s
+5203.7s	126	seresnet34 f1 ep 60/120 loss 1.1330 val_f1 0.4989 lr 6.41e-04 28.2s
+5344.5s	127	seresnet34 f1 ep 65/120 loss 1.2083 val_f1 0.4987 lr 5.59e-04 28.2s
+5485.1s	128	seresnet34 f1 ep 70/120 loss 1.0675 val_f1 0.5048 lr 4.78e-04 28.1s
+5625.2s	129	seresnet34 f1 ep 75/120 loss 1.0512 val_f1 0.4956 lr 3.99e-04 28.0s
+5765.1s	130	seresnet34 f1 ep 80/120 loss 0.9957 val_f1 0.4964 lr 3.24e-04 28.0s
+5904.9s	131	seresnet34 f1 ep 85/120 loss 0.9617 val_f1 0.4902 lr 2.54e-04 27.9s
+6045.4s	132	seresnet34 f1 ep 90/120 loss 0.7977 val_f1 0.5017 lr 1.90e-04 28.1s
+6185.6s	133	seresnet34 f1 ep 95/120 loss 1.0140 val_f1 0.4980 lr 1.35e-04 28.0s
+6269.5s	134	seresnet34 f1 ep 98/120 loss 0.5589 val_f1 0.5073 lr 1.05e-04 28.0s *
+6325.5s	135	seresnet34 f1 ep 100/120 loss 0.5574 val_f1 0.5026 lr 8.73e-05 28.1s
+6437.8s	136	seresnet34 f1 ep 104/120 loss 0.5479 val_f1 0.5084 lr 5.64e-05 28.0s *
+6465.7s	137	seresnet34 f1 ep 105/120 loss 0.5473 val_f1 0.5023 lr 4.97e-05 27.9s
+6605.5s	138	seresnet34 f1 ep 110/120 loss 0.5372 val_f1 0.4995 lr 2.22e-05 28.0s
+6745.7s	139	seresnet34 f1 ep 115/120 loss 0.5355 val_f1 0.4990 lr 5.59e-06 28.0s
+6773.7s	140	seresnet34 f1 ep 116/120 loss 0.5354 val_f1 0.5026 lr 3.58e-06 28.0s
+6801.6s	141	seresnet34 f1 ep 117/120 loss 0.5363 val_f1 0.5014 lr 2.01e-06 28.0s
+6829.6s	142	seresnet34 f1 ep 118/120 loss 0.5316 val_f1 0.5021 lr 1.00e-06 27.9s
+6857.5s	143	seresnet34 f1 ep 119/120 loss 0.5347 val_f1 0.5027 lr 1.00e-06 28.0s
+6885.5s	144	seresnet34 f1 ep 120/120 loss 0.5333 val_f1 0.4967 lr 1.00e-06 28.0s
+6887.4s	145	seresnet34 f1: best ep 104 val 0.5084; 8-view TTA ...
+6925.2s	146	seresnet34 f1: TTA val 0.5154 (56.8 min)
+6925.6s	147	
+6925.6s	148	========================================================================
+6925.6s	149	[seresnet34] FOLD 2  train=7926  val=1982  (elapsed 113.8m)
+6925.6s	150	========================================================================
+6926.2s	151	params 24.26M
+6954.2s	152	seresnet34 f2 ep 01/120 loss 3.9876 val_f1 0.0742 lr 4.80e-04 28.0s *
+6982.3s	153	seresnet34 f2 ep 02/120 loss 3.7774 val_f1 0.0951 lr 7.20e-04 28.1s *
+7010.3s	154	seresnet34 f2 ep 03/120 loss 3.6197 val_f1 0.0981 lr 9.60e-04 28.0s *
+7038.3s	155	seresnet34 f2 ep 04/120 loss 3.5262 val_f1 0.1339 lr 1.20e-03 28.0s *
+7066.3s	156	seresnet34 f2 ep 05/120 loss 3.4516 val_f1 0.0982 lr 1.20e-03 28.0s
+7122.4s	157	seresnet34 f2 ep 07/120 loss 3.1680 val_f1 0.1368 lr 1.20e-03 28.0s *
+7150.4s	158	seresnet34 f2 ep 08/120 loss 3.0613 val_f1 0.1664 lr 1.20e-03 28.1s *
+7178.5s	159	seresnet34 f2 ep 09/120 loss 3.0666 val_f1 0.1753 lr 1.20e-03 28.1s *
+7206.5s	160	seresnet34 f2 ep 10/120 loss 3.0690 val_f1 0.2131 lr 1.19e-03 28.0s *
+7234.5s	161	seresnet34 f2 ep 11/120 loss 2.9804 val_f1 0.2356 lr 1.19e-03 28.0s *
+7262.5s	162	seresnet34 f2 ep 12/120 loss 2.9107 val_f1 0.2891 lr 1.19e-03 28.0s *
+7290.5s	163	seresnet34 f2 ep 13/120 loss 2.8472 val_f1 0.3199 lr 1.19e-03 28.0s *
+7346.6s	164	seresnet34 f2 ep 15/120 loss 2.6577 val_f1 0.3429 lr 1.18e-03 28.1s *
+7374.7s	165	seresnet34 f2 ep 16/120 loss 2.6611 val_f1 0.3633 lr 1.17e-03 28.1s *
+7402.8s	166	seresnet34 f2 ep 17/120 loss 2.6397 val_f1 0.3751 lr 1.17e-03 28.1s *
+7430.9s	167	seresnet34 f2 ep 18/120 loss 2.5142 val_f1 0.4129 lr 1.16e-03 28.1s *
+7487.2s	168	seresnet34 f2 ep 20/120 loss 2.4322 val_f1 0.4151 lr 1.15e-03 28.2s *
+7515.4s	169	seresnet34 f2 ep 21/120 loss 2.4312 val_f1 0.4368 lr 1.14e-03 28.2s *
+7571.6s	170	seresnet34 f2 ep 23/120 loss 2.3007 val_f1 0.4402 lr 1.13e-03 28.1s *
+7599.7s	171	seresnet34 f2 ep 24/120 loss 2.3189 val_f1 0.4472 lr 1.12e-03 28.1s *
+7627.9s	172	seresnet34 f2 ep 25/120 loss 2.1672 val_f1 0.4579 lr 1.11e-03 28.2s *
+7656.0s	173	seresnet34 f2 ep 26/120 loss 2.2214 val_f1 0.4690 lr 1.10e-03 28.2s *
+7712.4s	174	seresnet34 f2 ep 28/120 loss 2.0748 val_f1 0.4813 lr 1.09e-03 28.2s *
+7768.8s	175	seresnet34 f2 ep 30/120 loss 2.0224 val_f1 0.4824 lr 1.07e-03 28.2s *
+7853.3s	176	seresnet34 f2 ep 33/120 loss 1.9268 val_f1 0.4829 lr 1.03e-03 28.2s *
+7909.5s	177	seresnet34 f2 ep 35/120 loss 1.8503 val_f1 0.4785 lr 1.01e-03 28.2s
+7993.8s	178	seresnet34 f2 ep 38/120 loss 1.7384 val_f1 0.4846 lr 9.72e-04 28.1s *
+8022.0s	179	seresnet34 f2 ep 39/120 loss 1.6080 val_f1 0.4873 lr 9.59e-04 28.2s *
+8050.1s	180	seresnet34 f2 ep 40/120 loss 1.6352 val_f1 0.4862 lr 9.46e-04 28.1s
+8134.6s	181	seresnet34 f2 ep 43/120 loss 1.7203 val_f1 0.4970 lr 9.05e-04 28.2s *
+8190.8s	182	seresnet34 f2 ep 45/120 loss 1.4484 val_f1 0.4840 lr 8.76e-04 28.1s
+8331.2s	183	seresnet34 f2 ep 50/120 loss 1.2721 val_f1 0.4846 lr 8.01e-04 28.2s
+8472.2s	184	seresnet34 f2 ep 55/120 loss 1.2560 val_f1 0.4972 lr 7.22e-04 28.2s *
+8612.7s	185	seresnet34 f2 ep 60/120 loss 1.1180 val_f1 0.4815 lr 6.41e-04 28.1s
+8752.6s	186	seresnet34 f2 ep 65/120 loss 1.1619 val_f1 0.4918 lr 5.59e-04 28.0s
+8780.7s	187	seresnet34 f2 ep 66/120 loss 1.1051 val_f1 0.4996 lr 5.43e-04 28.0s *
+8892.6s	188	seresnet34 f2 ep 70/120 loss 1.0615 val_f1 0.4853 lr 4.78e-04 28.0s
+9032.5s	189	seresnet34 f2 ep 75/120 loss 0.9989 val_f1 0.4878 lr 3.99e-04 28.0s
+9172.3s	190	seresnet34 f2 ep 80/120 loss 0.9188 val_f1 0.5002 lr 3.24e-04 28.0s *
+9312.3s	191	seresnet34 f2 ep 85/120 loss 0.8477 val_f1 0.4861 lr 2.54e-04 28.0s
+9452.2s	192	seresnet34 f2 ep 90/120 loss 1.0113 val_f1 0.4900 lr 1.90e-04 28.0s
+9592.2s	193	seresnet34 f2 ep 95/120 loss 0.9018 val_f1 0.4873 lr 1.35e-04 28.0s
+9732.0s	194	seresnet34 f2 ep 100/120 loss 0.5545 val_f1 0.4889 lr 8.73e-05 27.9s
+9871.7s	195	seresnet34 f2 ep 105/120 loss 0.5428 val_f1 0.4914 lr 4.97e-05 28.0s
+10012.1s	196	seresnet34 f2 ep 110/120 loss 0.5404 val_f1 0.4876 lr 2.22e-05 28.0s
+10152.0s	197	seresnet34 f2 ep 115/120 loss 0.5346 val_f1 0.4895 lr 5.59e-06 28.0s
+10180.0s	198	seresnet34 f2 ep 116/120 loss 0.5352 val_f1 0.4955 lr 3.58e-06 28.0s
+10208.1s	199	seresnet34 f2 ep 117/120 loss 0.5311 val_f1 0.4902 lr 2.01e-06 28.1s
+10236.2s	200	seresnet34 f2 ep 118/120 loss 0.5307 val_f1 0.4912 lr 1.00e-06 28.1s
+10264.2s	201	seresnet34 f2 ep 119/120 loss 0.5334 val_f1 0.4935 lr 1.00e-06 28.0s
+10292.3s	202	seresnet34 f2 ep 120/120 loss 0.5302 val_f1 0.4909 lr 1.00e-06 28.1s
+10294.2s	203	seresnet34 f2: best ep 80 val 0.5002; 8-view TTA ...
+10332.1s	204	seresnet34 f2: TTA val 0.4975 (56.8 min)
+10332.4s	205	
+10332.4s	206	========================================================================
+10332.4s	207	[seresnet34] FOLD 3  train=7927  val=1981  (elapsed 170.6m)
+10332.4s	208	========================================================================
+10333.1s	209	params 24.26M
+10361.4s	210	seresnet34 f3 ep 01/120 loss 4.0124 val_f1 0.0764 lr 4.80e-04 28.3s *
+10389.4s	211	seresnet34 f3 ep 02/120 loss 3.8301 val_f1 0.1172 lr 7.20e-04 28.0s *
+10417.3s	212	seresnet34 f3 ep 03/120 loss 3.6662 val_f1 0.1168 lr 9.60e-04 27.9s
+10445.2s	213	seresnet34 f3 ep 04/120 loss 3.5549 val_f1 0.1195 lr 1.20e-03 28.0s *
+10473.1s	214	seresnet34 f3 ep 05/120 loss 3.4296 val_f1 0.1180 lr 1.20e-03 27.9s
+10557.0s	215	seresnet34 f3 ep 08/120 loss 3.0769 val_f1 0.1764 lr 1.20e-03 28.0s *
+10585.0s	216	seresnet34 f3 ep 09/120 loss 3.1202 val_f1 0.2314 lr 1.20e-03 28.0s *
+10613.0s	217	seresnet34 f3 ep 10/120 loss 3.0684 val_f1 0.2687 lr 1.19e-03 28.0s *
+10641.0s	218	seresnet34 f3 ep 11/120 loss 2.9659 val_f1 0.3153 lr 1.19e-03 28.0s *
+10669.1s	219	seresnet34 f3 ep 12/120 loss 2.8727 val_f1 0.3339 lr 1.19e-03 28.0s *
+10697.1s	220	seresnet34 f3 ep 13/120 loss 2.8262 val_f1 0.3507 lr 1.19e-03 28.0s *
+10753.1s	221	seresnet34 f3 ep 15/120 loss 2.6480 val_f1 0.3762 lr 1.18e-03 28.0s *
+10809.0s	222	seresnet34 f3 ep 17/120 loss 2.5229 val_f1 0.4097 lr 1.17e-03 28.0s *
+10837.0s	223	seresnet34 f3 ep 18/120 loss 2.6036 val_f1 0.4281 lr 1.16e-03 28.1s *
+10865.1s	224	seresnet34 f3 ep 19/120 loss 2.4176 val_f1 0.4386 lr 1.16e-03 28.1s *
+10893.3s	225	seresnet34 f3 ep 20/120 loss 2.4215 val_f1 0.4603 lr 1.15e-03 28.1s *
+10921.4s	226	seresnet34 f3 ep 21/120 loss 2.3409 val_f1 0.4624 lr 1.14e-03 28.2s *
+10977.8s	227	seresnet34 f3 ep 23/120 loss 2.3097 val_f1 0.4655 lr 1.13e-03 28.2s *
+11005.9s	228	seresnet34 f3 ep 24/120 loss 2.2348 val_f1 0.4698 lr 1.12e-03 28.1s *
+11034.0s	229	seresnet34 f3 ep 25/120 loss 2.3078 val_f1 0.4686 lr 1.11e-03 28.1s
+11062.2s	230	seresnet34 f3 ep 26/120 loss 2.1506 val_f1 0.4733 lr 1.10e-03 28.1s *
+11090.3s	231	seresnet34 f3 ep 27/120 loss 2.0010 val_f1 0.4753 lr 1.09e-03 28.1s *
+11118.4s	232	seresnet34 f3 ep 28/120 loss 2.0349 val_f1 0.4764 lr 1.09e-03 28.2s *
+11146.6s	233	seresnet34 f3 ep 29/120 loss 2.0459 val_f1 0.4902 lr 1.08e-03 28.2s *
+11174.8s	234	seresnet34 f3 ep 30/120 loss 1.9384 val_f1 0.4911 lr 1.07e-03 28.2s *
+11259.3s	235	seresnet34 f3 ep 33/120 loss 1.7870 val_f1 0.5011 lr 1.03e-03 28.2s *
+11287.4s	236	seresnet34 f3 ep 34/120 loss 1.6754 val_f1 0.5019 lr 1.02e-03 28.1s *
+11315.5s	237	seresnet34 f3 ep 35/120 loss 1.7915 val_f1 0.5024 lr 1.01e-03 28.1s *
+11343.6s	238	seresnet34 f3 ep 36/120 loss 1.7756 val_f1 0.5113 lr 9.97e-04 28.1s *
+11456.0s	239	seresnet34 f3 ep 40/120 loss 1.5826 val_f1 0.5037 lr 9.46e-04 28.0s
+11596.0s	240	seresnet34 f3 ep 45/120 loss 1.4070 val_f1 0.5057 lr 8.76e-04 28.0s
+11708.7s	241	seresnet34 f3 ep 49/120 loss 1.4122 val_f1 0.5159 lr 8.16e-04 28.3s *
+11736.9s	242	seresnet34 f3 ep 50/120 loss 1.3372 val_f1 0.5016 lr 8.01e-04 28.1s
+11877.4s	243	seresnet34 f3 ep 55/120 loss 1.2311 val_f1 0.5007 lr 7.22e-04 28.1s
+12018.3s	244	seresnet34 f3 ep 60/120 loss 1.2133 val_f1 0.4972 lr 6.41e-04 28.3s
+12158.7s	245	seresnet34 f3 ep 65/120 loss 1.1400 val_f1 0.5030 lr 5.59e-04 28.1s
+12299.5s	246	seresnet34 f3 ep 70/120 loss 1.1184 val_f1 0.5018 lr 4.78e-04 28.3s
+12440.4s	247	seresnet34 f3 ep 75/120 loss 0.9018 val_f1 0.5017 lr 3.99e-04 28.1s
+12581.2s	248	seresnet34 f3 ep 80/120 loss 0.9425 val_f1 0.5020 lr 3.24e-04 28.2s
+12722.2s	249	seresnet34 f3 ep 85/120 loss 0.9273 val_f1 0.5030 lr 2.54e-04 28.2s
+12862.5s	250	seresnet34 f3 ep 90/120 loss 0.8287 val_f1 0.5036 lr 1.90e-04 28.0s
+13002.4s	251	seresnet34 f3 ep 95/120 loss 0.8114 val_f1 0.5021 lr 1.35e-04 28.0s
+13142.2s	252	seresnet34 f3 ep 100/120 loss 0.5433 val_f1 0.5033 lr 8.73e-05 28.0s
+13281.9s	253	seresnet34 f3 ep 105/120 loss 0.5342 val_f1 0.5080 lr 4.97e-05 28.0s
+13421.6s	254	seresnet34 f3 ep 110/120 loss 0.5296 val_f1 0.5022 lr 2.22e-05 27.9s
+13561.5s	255	seresnet34 f3 ep 115/120 loss 0.5274 val_f1 0.5059 lr 5.59e-06 28.0s
+13589.6s	256	seresnet34 f3 ep 116/120 loss 0.5331 val_f1 0.5047 lr 3.58e-06 28.1s
+13617.6s	257	seresnet34 f3 ep 117/120 loss 0.5249 val_f1 0.5020 lr 2.01e-06 28.0s
+13645.7s	258	seresnet34 f3 ep 118/120 loss 0.5242 val_f1 0.5030 lr 1.00e-06 28.0s
+13673.7s	259	seresnet34 f3 ep 119/120 loss 0.5251 val_f1 0.5060 lr 1.00e-06 28.0s
+13701.7s	260	seresnet34 f3 ep 120/120 loss 0.5305 val_f1 0.5050 lr 1.00e-06 28.0s
+13703.6s	261	seresnet34 f3: best ep 49 val 0.5159; 8-view TTA ...
+13741.4s	262	seresnet34 f3: TTA val 0.5123 (56.8 min)
+13741.7s	263	
+13741.7s	264	========================================================================
+13741.7s	265	[seresnet34] FOLD 4  train=7927  val=1981  (elapsed 227.4m)
+13741.7s	266	========================================================================
+13742.4s	267	params 24.26M
+13770.4s	268	seresnet34 f4 ep 01/120 loss 4.0195 val_f1 0.0729 lr 4.80e-04 28.0s *
+13798.5s	269	seresnet34 f4 ep 02/120 loss 3.8110 val_f1 0.0908 lr 7.20e-04 28.1s *
+13826.5s	270	seresnet34 f4 ep 03/120 loss 3.6465 val_f1 0.0930 lr 9.60e-04 28.1s *
+13854.6s	271	seresnet34 f4 ep 04/120 loss 3.5291 val_f1 0.1052 lr 1.20e-03 28.1s *
+13882.6s	272	seresnet34 f4 ep 05/120 loss 3.4100 val_f1 0.0695 lr 1.20e-03 28.0s
+13938.8s	273	seresnet34 f4 ep 07/120 loss 3.1522 val_f1 0.1431 lr 1.20e-03 28.1s *
+13994.8s	274	seresnet34 f4 ep 09/120 loss 3.0698 val_f1 0.1901 lr 1.20e-03 28.0s *
+14023.0s	275	seresnet34 f4 ep 10/120 loss 3.0058 val_f1 0.2112 lr 1.19e-03 28.2s *
+14051.4s	276	seresnet34 f4 ep 11/120 loss 2.9442 val_f1 0.2808 lr 1.19e-03 28.4s *
+14079.2s	277	seresnet34 f4 ep 12/120 loss 2.8868 val_f1 0.3166 lr 1.19e-03 27.9s *
+14107.5s	278	seresnet34 f4 ep 13/120 loss 2.8004 val_f1 0.3210 lr 1.19e-03 28.2s *
+14135.9s	279	seresnet34 f4 ep 14/120 loss 2.7871 val_f1 0.3334 lr 1.18e-03 28.4s *
+14163.8s	280	seresnet34 f4 ep 15/120 loss 2.7571 val_f1 0.3449 lr 1.18e-03 27.9s *
+14192.2s	281	seresnet34 f4 ep 16/120 loss 2.6545 val_f1 0.3588 lr 1.17e-03 28.4s *
+14220.2s	282	seresnet34 f4 ep 17/120 loss 2.6552 val_f1 0.3707 lr 1.17e-03 28.0s *
+14248.5s	283	seresnet34 f4 ep 18/120 loss 2.5646 val_f1 0.3958 lr 1.16e-03 28.3s *
+14304.7s	284	seresnet34 f4 ep 20/120 loss 2.4184 val_f1 0.3961 lr 1.15e-03 28.2s *
+14332.9s	285	seresnet34 f4 ep 21/120 loss 2.3632 val_f1 0.4124 lr 1.14e-03 28.2s *
+14360.9s	286	seresnet34 f4 ep 22/120 loss 2.3464 val_f1 0.4270 lr 1.14e-03 28.0s *
+14417.1s	287	seresnet34 f4 ep 24/120 loss 2.3103 val_f1 0.4397 lr 1.12e-03 27.9s *
+14445.4s	288	seresnet34 f4 ep 25/120 loss 2.2451 val_f1 0.4432 lr 1.11e-03 28.3s *
+14473.6s	289	seresnet34 f4 ep 26/120 loss 2.1648 val_f1 0.4496 lr 1.10e-03 28.2s *
+14530.0s	290	seresnet34 f4 ep 28/120 loss 2.0898 val_f1 0.4674 lr 1.09e-03 28.3s *
+14586.3s	291	seresnet34 f4 ep 30/120 loss 2.0384 val_f1 0.4532 lr 1.07e-03 28.4s
+14614.3s	292	seresnet34 f4 ep 31/120 loss 1.9051 val_f1 0.4679 lr 1.05e-03 28.0s *
+14642.5s	293	seresnet34 f4 ep 32/120 loss 1.8584 val_f1 0.4734 lr 1.04e-03 28.2s *
+14698.7s	294	seresnet34 f4 ep 34/120 loss 1.8623 val_f1 0.4773 lr 1.02e-03 28.0s *
+14727.0s	295	seresnet34 f4 ep 35/120 loss 1.7624 val_f1 0.4806 lr 1.01e-03 28.3s *
+14783.3s	296	seresnet34 f4 ep 37/120 loss 1.7363 val_f1 0.4876 lr 9.85e-04 28.3s *
+14811.3s	297	seresnet34 f4 ep 38/120 loss 1.6883 val_f1 0.4878 lr 9.72e-04 28.0s *
+14867.6s	298	seresnet34 f4 ep 40/120 loss 1.6149 val_f1 0.4856 lr 9.46e-04 28.3s
+14980.0s	299	seresnet34 f4 ep 44/120 loss 1.4895 val_f1 0.4883 lr 8.90e-04 28.3s *
+15008.0s	300	seresnet34 f4 ep 45/120 loss 1.5789 val_f1 0.4888 lr 8.76e-04 28.1s *
+15036.2s	301	seresnet34 f4 ep 46/120 loss 1.4536 val_f1 0.4956 lr 8.61e-04 28.2s *
+15148.7s	302	seresnet34 f4 ep 50/120 loss 1.3922 val_f1 0.4928 lr 8.01e-04 27.9s
+15289.4s	303	seresnet34 f4 ep 55/120 loss 1.2722 val_f1 0.4884 lr 7.22e-04 28.0s
+15317.7s	304	seresnet34 f4 ep 56/120 loss 1.3303 val_f1 0.4975 lr 7.06e-04 28.4s *
+15430.1s	305	seresnet34 f4 ep 60/120 loss 1.2365 val_f1 0.4978 lr 6.41e-04 28.0s *
+15458.5s	306	seresnet34 f4 ep 61/120 loss 1.2698 val_f1 0.5003 lr 6.25e-04 28.4s *
+15570.9s	307	seresnet34 f4 ep 65/120 loss 1.1556 val_f1 0.4817 lr 5.59e-04 28.1s
+15711.7s	308	seresnet34 f4 ep 70/120 loss 0.9731 val_f1 0.4999 lr 4.78e-04 28.3s
+15852.2s	309	seresnet34 f4 ep 75/120 loss 0.9015 val_f1 0.4966 lr 3.99e-04 28.3s
+15992.8s	310	seresnet34 f4 ep 80/120 loss 1.0645 val_f1 0.4952 lr 3.24e-04 28.3s
+16133.4s	311	seresnet34 f4 ep 85/120 loss 0.9376 val_f1 0.4932 lr 2.54e-04 28.1s
+16274.0s	312	seresnet34 f4 ep 90/120 loss 0.8234 val_f1 0.4960 lr 1.90e-04 28.0s
+16414.7s	313	seresnet34 f4 ep 95/120 loss 1.0113 val_f1 0.4925 lr 1.35e-04 27.9s
+16555.0s	314	seresnet34 f4 ep 100/120 loss 0.5616 val_f1 0.4980 lr 8.73e-05 27.9s
+16611.2s	315	seresnet34 f4 ep 102/120 loss 0.5558 val_f1 0.5056 lr 7.11e-05 28.0s *
+16639.4s	316	seresnet34 f4 ep 103/120 loss 0.5560 val_f1 0.5070 lr 6.35e-05 28.3s *
+16695.5s	317	seresnet34 f4 ep 105/120 loss 0.5507 val_f1 0.5033 lr 4.97e-05 28.1s
+16835.9s	318	seresnet34 f4 ep 110/120 loss 0.5436 val_f1 0.4983 lr 2.22e-05 28.1s
+16976.3s	319	seresnet34 f4 ep 115/120 loss 0.5444 val_f1 0.5001 lr 5.59e-06 28.2s
+17004.2s	320	seresnet34 f4 ep 116/120 loss 0.5366 val_f1 0.4936 lr 3.58e-06 27.9s
+17032.3s	321	seresnet34 f4 ep 117/120 loss 0.5370 val_f1 0.4983 lr 2.01e-06 28.1s
+17060.4s	322	seresnet34 f4 ep 118/120 loss 0.5383 val_f1 0.4999 lr 1.00e-06 28.1s
+17088.4s	323	seresnet34 f4 ep 119/120 loss 0.5420 val_f1 0.5021 lr 1.00e-06 28.0s
+17116.7s	324	seresnet34 f4 ep 120/120 loss 0.5371 val_f1 0.4976 lr 1.00e-06 28.4s
+17118.6s	325	seresnet34 f4: best ep 103 val 0.5070; 8-view TTA ...
+17156.0s	326	seresnet34 f4: TTA val 0.5170 (56.9 min)
+17156.3s	327	
+17156.3s	328	========================================================================
+17156.3s	329	[convnext] FOLD 0  train=7926  val=1982  (elapsed 284.3m)
+17156.3s	330	========================================================================
+17156.7s	331	params 13.44M
+17199.4s	332	convnext f0 ep 01/120 loss 3.8240 val_f1 0.1016 lr 4.80e-04 42.6s *
+17226.2s	333	convnext f0 ep 02/120 loss 3.6105 val_f1 0.1178 lr 7.20e-04 26.9s *
+17253.1s	334	convnext f0 ep 03/120 loss 3.4862 val_f1 0.0763 lr 9.60e-04 26.8s
+17279.9s	335	convnext f0 ep 04/120 loss 3.3564 val_f1 0.0643 lr 1.20e-03 26.8s
+17306.8s	336	convnext f0 ep 05/120 loss 3.2789 val_f1 0.0543 lr 1.20e-03 26.9s
+17441.4s	337	convnext f0 ep 10/120 loss 2.9478 val_f1 0.1917 lr 1.19e-03 27.1s *
+17468.3s	338	convnext f0 ep 11/120 loss 2.8772 val_f1 0.2590 lr 1.19e-03 26.9s *
+17522.3s	339	convnext f0 ep 13/120 loss 2.7788 val_f1 0.3292 lr 1.19e-03 27.0s *
+17549.1s	340	convnext f0 ep 14/120 loss 2.6082 val_f1 0.3435 lr 1.18e-03 26.8s *
+17576.2s	341	convnext f0 ep 15/120 loss 2.6774 val_f1 0.3554 lr 1.18e-03 27.1s *
+17603.1s	342	convnext f0 ep 16/120 loss 2.5698 val_f1 0.3845 lr 1.17e-03 26.9s *
+17630.1s	343	convnext f0 ep 17/120 loss 2.4652 val_f1 0.3898 lr 1.17e-03 27.0s *
+17683.9s	344	convnext f0 ep 19/120 loss 2.3914 val_f1 0.4196 lr 1.16e-03 26.8s *
+17711.0s	345	convnext f0 ep 20/120 loss 2.4108 val_f1 0.4109 lr 1.15e-03 27.0s
+17737.8s	346	convnext f0 ep 21/120 loss 2.2847 val_f1 0.4349 lr 1.14e-03 26.9s *
+17764.8s	347	convnext f0 ep 22/120 loss 2.2339 val_f1 0.4367 lr 1.14e-03 26.9s *
+17791.8s	348	convnext f0 ep 23/120 loss 2.2047 val_f1 0.4461 lr 1.13e-03 27.0s *
+17818.6s	349	convnext f0 ep 24/120 loss 2.1276 val_f1 0.4491 lr 1.12e-03 26.9s *
+17845.7s	350	convnext f0 ep 25/120 loss 2.0099 val_f1 0.4429 lr 1.11e-03 27.1s
+17872.6s	351	convnext f0 ep 26/120 loss 2.0274 val_f1 0.4598 lr 1.10e-03 26.9s *
+17899.6s	352	convnext f0 ep 27/120 loss 2.0729 val_f1 0.4814 lr 1.09e-03 27.1s *
+17953.5s	353	convnext f0 ep 29/120 loss 1.9175 val_f1 0.4872 lr 1.08e-03 26.9s *
+17980.6s	354	convnext f0 ep 30/120 loss 1.8097 val_f1 0.4876 lr 1.07e-03 27.1s *
+18061.5s	355	convnext f0 ep 33/120 loss 1.6508 val_f1 0.4973 lr 1.03e-03 27.0s *
+18115.5s	356	convnext f0 ep 35/120 loss 1.4956 val_f1 0.5030 lr 1.01e-03 27.2s *
+18223.1s	357	convnext f0 ep 39/120 loss 1.4252 val_f1 0.5071 lr 9.59e-04 26.9s *
+18250.2s	358	convnext f0 ep 40/120 loss 1.4452 val_f1 0.5040 lr 9.46e-04 27.1s
+HOW MUCH TIME more ?
+
+About 1 hour 58–59 minutes left — it will finish right around 6:00 PM IST (~25,350–25,400s / ~7h 03m total on your Kaggle timer).
+
+Exact Timeline for the Remaining ~2 Hours
+Current position (18250.2s = 5h 04m): elapsed_min() is 302.6 min, and CFG.time_budget_min = 420 stops new training epochs at 420.0 min (25295.8s), leaving ~117.4 min + ~1–2 min for final TTA and build_submission().
+Good news on progress:
+All 5 folds of seresnet34 finished with TTA val_f1 = 0.5030, 0.5154, 0.4975, 0.5123, 0.5170 (mean 0.5090).
+convnext (~26.9s/ep) is learning faster and stronger — at Ep 39 of Fold 0 it already reached 0.5071, passing seresnet34 Fold 0's 120-epoch best (0.5070).
+What will complete before 420 min:
+convnext Fold 0: finishes in ~36 min (around ~339 min elapsed).
+convnext Fold 1: finishes in ~55 min (around ~394 min elapsed).
+convnext Fold 2: starts at ~394 min (< 415 check passes at line 825), trains for ~26 min (~57–58 epochs), breaks cleanly at 420 min (line 869), and still runs TTA & saves since trained_eps >= 10 (line 888).
+Having 3 folds of convnext (0, 1, 2) clears the >= 3 requirement at line 1132, so /kaggle/working/submission.csv will blend seresnet34 (5 folds) + convnext (3 folds) (densenet121, highres_resnet, and do_pseudo() will be skipped).
+logs:
+Time
+#
+Log Message
+7.8s	1	0.00s - Debugger warning: It seems that frozen modules are being used, which may
+7.8s	2	0.00s - make the debugger miss breakpoints. Please pass -Xfrozen_modules=off
+7.8s	3	0.00s - to python to disable frozen modules.
+7.8s	4	0.00s - Note: Debugging will proceed. Set PYDEVD_DISABLE_FILE_VALIDATION=1 to disable this validation.
+8.3s	5	0.00s - Debugger warning: It seems that frozen modules are being used, which may
+8.3s	6	0.00s - make the debugger miss breakpoints. Please pass -Xfrozen_modules=off
+8.3s	7	0.00s - to python to disable frozen modules.
+8.3s	8	0.00s - Note: Debugging will proceed. Set PYDEVD_DISABLE_FILE_VALIDATION=1 to disable this validation.
+17.8s	9	device: cuda | debug: False | run_tag: v4_fixed
+17.8s	10	gpu[0]: Tesla T4 (15.6 GB)
+17.8s	11	gpu[1]: Tesla T4 (15.6 GB)
+17.9s	12	train 9908  test 3325  classes 20
+17.9s	13	class counts: [499, 456, 550, 467, 609, 420, 538, 474, 621, 442, 495, 532, 550, 519, 455, 385, 486, 437, 484, 489]
+17.9s	14	run dir: /kaggle/working/v4_fixed
+17.9s	15	fold sizes: [1982, 1982, 1982, 1981, 1981]
+17.9s	16	loading train ...
+33.8s	17	  loaded 3000 / 9908
+48.9s	18	  loaded 6000 / 9908
+64.4s	19	  loaded 9000 / 9908
+69.4s	20	loading test ...
+81.4s	21	  loaded 3000 / 3325
+82.8s	22	loaded in 64.7s | train (9908, 3, 224, 224) | test (3325, 3, 224, 224)
+94.9s	23	mean (float64): [0.5481, 0.5037, 0.4518] std: [0.2106, 0.2011, 0.2083]
+95.5s	24	X_train cached on GPU VRAM (1.49 GB, free 14.0 GB)
+95.8s	25	
+95.8s	26	========================================================================
+95.8s	27	[seresnet34] FOLD 0  train=7926  val=1982  (elapsed 0.0m)
+95.8s	28	========================================================================
+96.6s	29	params 24.26M
+136.6s	30	seresnet34 f0 ep 01/120 loss 4.0193 val_f1 0.0586 lr 4.80e-04 35.2s *
+163.6s	31	seresnet34 f0 ep 02/120 loss 3.8321 val_f1 0.0985 lr 7.20e-04 26.9s *
+192.0s	32	seresnet34 f0 ep 03/120 loss 3.6912 val_f1 0.1205 lr 9.60e-04 28.4s *
+220.8s	33	seresnet34 f0 ep 04/120 loss 3.6055 val_f1 0.0899 lr 1.20e-03 28.8s
+248.3s	34	seresnet34 f0 ep 05/120 loss 3.5140 val_f1 0.1060 lr 1.20e-03 27.5s
+304.5s	35	seresnet34 f0 ep 07/120 loss 3.2470 val_f1 0.1337 lr 1.20e-03 28.3s *
+332.4s	36	seresnet34 f0 ep 08/120 loss 3.1386 val_f1 0.1859 lr 1.20e-03 28.0s *
+360.3s	37	seresnet34 f0 ep 09/120 loss 3.1330 val_f1 0.2000 lr 1.20e-03 27.9s *
+388.4s	38	seresnet34 f0 ep 10/120 loss 3.0594 val_f1 0.2256 lr 1.19e-03 28.1s *
+416.6s	39	seresnet34 f0 ep 11/120 loss 3.0342 val_f1 0.2524 lr 1.19e-03 28.2s *
+444.6s	40	seresnet34 f0 ep 12/120 loss 2.9401 val_f1 0.2698 lr 1.19e-03 28.0s *
+472.9s	41	seresnet34 f0 ep 13/120 loss 2.8555 val_f1 0.3268 lr 1.19e-03 28.3s *
+500.9s	42	seresnet34 f0 ep 14/120 loss 2.8165 val_f1 0.3314 lr 1.18e-03 28.0s *
+528.8s	43	seresnet34 f0 ep 15/120 loss 2.7749 val_f1 0.3490 lr 1.18e-03 27.9s *
+557.1s	44	seresnet34 f0 ep 16/120 loss 2.6818 val_f1 0.3763 lr 1.17e-03 28.3s *
+613.2s	45	seresnet34 f0 ep 18/120 loss 2.5643 val_f1 0.4015 lr 1.16e-03 27.9s *
+641.2s	46	seresnet34 f0 ep 19/120 loss 2.5247 val_f1 0.4135 lr 1.16e-03 28.0s *
+669.3s	47	seresnet34 f0 ep 20/120 loss 2.4822 val_f1 0.4246 lr 1.15e-03 28.1s *
+725.4s	48	seresnet34 f0 ep 22/120 loss 2.4002 val_f1 0.4353 lr 1.14e-03 28.0s *
+753.5s	49	seresnet34 f0 ep 23/120 loss 2.4111 val_f1 0.4473 lr 1.13e-03 28.1s *
+782.0s	50	seresnet34 f0 ep 24/120 loss 2.3427 val_f1 0.4537 lr 1.12e-03 28.4s *
+809.9s	51	seresnet34 f0 ep 25/120 loss 2.3496 val_f1 0.4570 lr 1.11e-03 28.0s *
+837.9s	52	seresnet34 f0 ep 26/120 loss 2.2113 val_f1 0.4579 lr 1.10e-03 28.0s *
+866.1s	53	seresnet34 f0 ep 27/120 loss 2.1426 val_f1 0.4607 lr 1.09e-03 28.2s *
+894.3s	54	seresnet34 f0 ep 28/120 loss 2.2319 val_f1 0.4648 lr 1.09e-03 28.2s *
+950.2s	55	seresnet34 f0 ep 30/120 loss 2.0230 val_f1 0.4874 lr 1.07e-03 28.0s *
+1006.6s	56	seresnet34 f0 ep 32/120 loss 1.9642 val_f1 0.4876 lr 1.04e-03 28.3s *
+1090.8s	57	seresnet34 f0 ep 35/120 loss 1.8943 val_f1 0.4933 lr 1.01e-03 28.3s *
+1175.1s	58	seresnet34 f0 ep 38/120 loss 1.7671 val_f1 0.4975 lr 9.72e-04 28.2s *
+1231.3s	59	seresnet34 f0 ep 40/120 loss 1.6636 val_f1 0.5007 lr 9.46e-04 28.2s *
+1315.8s	60	seresnet34 f0 ep 43/120 loss 1.6038 val_f1 0.5009 lr 9.05e-04 28.3s *
+1371.7s	61	seresnet34 f0 ep 45/120 loss 1.6415 val_f1 0.4958 lr 8.76e-04 27.9s
+1399.8s	62	seresnet34 f0 ep 46/120 loss 1.6052 val_f1 0.5032 lr 8.61e-04 28.1s *
+1512.4s	63	seresnet34 f0 ep 50/120 loss 1.4954 val_f1 0.4983 lr 8.01e-04 28.3s
+1596.9s	64	seresnet34 f0 ep 53/120 loss 1.2547 val_f1 0.5039 lr 7.54e-04 28.5s *
+1652.8s	65	seresnet34 f0 ep 55/120 loss 1.3860 val_f1 0.4998 lr 7.22e-04 28.0s
+1737.3s	66	seresnet34 f0 ep 58/120 loss 1.2879 val_f1 0.5042 lr 6.74e-04 27.8s *
+1793.8s	67	seresnet34 f0 ep 60/120 loss 1.2783 val_f1 0.5013 lr 6.41e-04 28.3s
+1878.0s	68	seresnet34 f0 ep 63/120 loss 1.2926 val_f1 0.5070 lr 5.92e-04 28.3s *
+1934.0s	69	seresnet34 f0 ep 65/120 loss 1.0551 val_f1 0.4967 lr 5.59e-04 28.0s
+2075.0s	70	seresnet34 f0 ep 70/120 loss 1.2694 val_f1 0.4946 lr 4.78e-04 28.2s
+2215.2s	71	seresnet34 f0 ep 75/120 loss 0.8895 val_f1 0.4847 lr 3.99e-04 27.8s
+2356.2s	72	seresnet34 f0 ep 80/120 loss 1.0240 val_f1 0.4893 lr 3.24e-04 28.2s
+2496.4s	73	seresnet34 f0 ep 85/120 loss 1.0518 val_f1 0.4909 lr 2.54e-04 28.1s
+2636.8s	74	seresnet34 f0 ep 90/120 loss 1.0350 val_f1 0.5001 lr 1.90e-04 28.1s
+2777.3s	75	seresnet34 f0 ep 95/120 loss 0.8989 val_f1 0.5002 lr 1.35e-04 28.1s
+2917.6s	76	seresnet34 f0 ep 100/120 loss 0.5626 val_f1 0.4987 lr 8.73e-05 28.1s
+3057.8s	77	seresnet34 f0 ep 105/120 loss 0.5525 val_f1 0.5064 lr 4.97e-05 28.0s
+3197.7s	78	seresnet34 f0 ep 110/120 loss 0.5452 val_f1 0.4970 lr 2.22e-05 28.0s
+3337.8s	79	seresnet34 f0 ep 115/120 loss 0.5444 val_f1 0.4955 lr 5.59e-06 28.0s
+3365.9s	80	seresnet34 f0 ep 116/120 loss 0.5391 val_f1 0.4958 lr 3.58e-06 28.1s
+3394.0s	81	seresnet34 f0 ep 117/120 loss 0.5375 val_f1 0.4974 lr 2.01e-06 28.1s
+3421.9s	82	seresnet34 f0 ep 118/120 loss 0.5417 val_f1 0.4957 lr 1.00e-06 28.0s
+3449.8s	83	seresnet34 f0 ep 119/120 loss 0.5454 val_f1 0.4966 lr 1.00e-06 27.9s
+3477.8s	84	seresnet34 f0 ep 120/120 loss 0.5390 val_f1 0.4972 lr 1.00e-06 27.9s
+3479.8s	85	seresnet34 f0: best ep 63 val 0.5070; 8-view TTA ...
+3518.0s	86	seresnet34 f0: TTA val 0.5030 (56.9 min)
+3518.3s	87	
+3518.3s	88	========================================================================
+3518.3s	89	[seresnet34] FOLD 1  train=7926  val=1982  (elapsed 57.0m)
+3518.3s	90	========================================================================
+3518.9s	91	params 24.26M
+3546.9s	92	seresnet34 f1 ep 01/120 loss 4.0167 val_f1 0.0716 lr 4.80e-04 28.0s *
+3575.0s	93	seresnet34 f1 ep 02/120 loss 3.8162 val_f1 0.0967 lr 7.20e-04 28.1s *
+3603.1s	94	seresnet34 f1 ep 03/120 loss 3.6585 val_f1 0.1299 lr 9.60e-04 28.0s *
+3631.1s	95	seresnet34 f1 ep 04/120 loss 3.5417 val_f1 0.1139 lr 1.20e-03 28.0s
+3659.1s	96	seresnet34 f1 ep 05/120 loss 3.4338 val_f1 0.1027 lr 1.20e-03 28.0s
+3771.1s	97	seresnet34 f1 ep 09/120 loss 3.0911 val_f1 0.1670 lr 1.20e-03 28.0s *
+3799.1s	98	seresnet34 f1 ep 10/120 loss 2.9930 val_f1 0.2553 lr 1.19e-03 28.0s *
+3827.1s	99	seresnet34 f1 ep 11/120 loss 2.9145 val_f1 0.2877 lr 1.19e-03 28.0s *
+3855.2s	100	seresnet34 f1 ep 12/120 loss 2.8704 val_f1 0.2975 lr 1.19e-03 28.1s *
+3883.3s	101	seresnet34 f1 ep 13/120 loss 2.8239 val_f1 0.3336 lr 1.19e-03 28.1s *
+3911.4s	102	seresnet34 f1 ep 14/120 loss 2.7793 val_f1 0.3619 lr 1.18e-03 28.1s *
+3939.6s	103	seresnet34 f1 ep 15/120 loss 2.7616 val_f1 0.3737 lr 1.18e-03 28.2s *
+3995.8s	104	seresnet34 f1 ep 17/120 loss 2.5731 val_f1 0.4023 lr 1.17e-03 28.1s *
+4023.9s	105	seresnet34 f1 ep 18/120 loss 2.5176 val_f1 0.4129 lr 1.16e-03 28.1s *
+4052.0s	106	seresnet34 f1 ep 19/120 loss 2.5144 val_f1 0.4146 lr 1.16e-03 28.1s *
+4080.1s	107	seresnet34 f1 ep 20/120 loss 2.4199 val_f1 0.4189 lr 1.15e-03 28.1s *
+4108.1s	108	seresnet34 f1 ep 21/120 loss 2.4099 val_f1 0.4261 lr 1.14e-03 28.1s *
+4164.3s	109	seresnet34 f1 ep 23/120 loss 2.2905 val_f1 0.4382 lr 1.13e-03 28.1s *
+4192.4s	110	seresnet34 f1 ep 24/120 loss 2.1961 val_f1 0.4604 lr 1.12e-03 28.1s *
+4220.5s	111	seresnet34 f1 ep 25/120 loss 2.1717 val_f1 0.4605 lr 1.11e-03 28.1s *
+4248.7s	112	seresnet34 f1 ep 26/120 loss 2.0908 val_f1 0.4606 lr 1.10e-03 28.2s *
+4276.9s	113	seresnet34 f1 ep 27/120 loss 2.0522 val_f1 0.4790 lr 1.09e-03 28.2s *
+4361.2s	114	seresnet34 f1 ep 30/120 loss 2.0411 val_f1 0.4557 lr 1.07e-03 28.1s
+4389.4s	115	seresnet34 f1 ep 31/120 loss 2.0153 val_f1 0.4794 lr 1.05e-03 28.2s *
+4417.6s	116	seresnet34 f1 ep 32/120 loss 1.9780 val_f1 0.4826 lr 1.04e-03 28.2s *
+4445.8s	117	seresnet34 f1 ep 33/120 loss 1.8361 val_f1 0.4836 lr 1.03e-03 28.2s *
+4474.0s	118	seresnet34 f1 ep 34/120 loss 1.8432 val_f1 0.4883 lr 1.02e-03 28.2s *
+4502.2s	119	seresnet34 f1 ep 35/120 loss 1.7863 val_f1 0.4855 lr 1.01e-03 28.1s
+4530.3s	120	seresnet34 f1 ep 36/120 loss 1.7129 val_f1 0.4934 lr 9.97e-04 28.1s *
+4642.4s	121	seresnet34 f1 ep 40/120 loss 1.6793 val_f1 0.4760 lr 9.46e-04 27.9s
+4754.4s	122	seresnet34 f1 ep 44/120 loss 1.4427 val_f1 0.4978 lr 8.90e-04 28.1s *
+4782.4s	123	seresnet34 f1 ep 45/120 loss 1.6302 val_f1 0.4880 lr 8.76e-04 28.0s
+4810.5s	124	seresnet34 f1 ep 46/120 loss 1.5499 val_f1 0.5003 lr 8.61e-04 28.1s *
+4922.7s	125	seresnet34 f1 ep 50/120 loss 1.3612 val_f1 0.5055 lr 8.01e-04 28.1s *
+5062.9s	126	seresnet34 f1 ep 55/120 loss 1.3354 val_f1 0.4970 lr 7.22e-04 28.1s
+5203.7s	127	seresnet34 f1 ep 60/120 loss 1.1330 val_f1 0.4989 lr 6.41e-04 28.2s
+5344.5s	128	seresnet34 f1 ep 65/120 loss 1.2083 val_f1 0.4987 lr 5.59e-04 28.2s
+5485.1s	129	seresnet34 f1 ep 70/120 loss 1.0675 val_f1 0.5048 lr 4.78e-04 28.1s
+5625.2s	130	seresnet34 f1 ep 75/120 loss 1.0512 val_f1 0.4956 lr 3.99e-04 28.0s
+5765.1s	131	seresnet34 f1 ep 80/120 loss 0.9957 val_f1 0.4964 lr 3.24e-04 28.0s
+5904.9s	132	seresnet34 f1 ep 85/120 loss 0.9617 val_f1 0.4902 lr 2.54e-04 27.9s
+6045.4s	133	seresnet34 f1 ep 90/120 loss 0.7977 val_f1 0.5017 lr 1.90e-04 28.1s
+6185.6s	134	seresnet34 f1 ep 95/120 loss 1.0140 val_f1 0.4980 lr 1.35e-04 28.0s
+6269.5s	135	seresnet34 f1 ep 98/120 loss 0.5589 val_f1 0.5073 lr 1.05e-04 28.0s *
+6325.5s	136	seresnet34 f1 ep 100/120 loss 0.5574 val_f1 0.5026 lr 8.73e-05 28.1s
+6437.8s	137	seresnet34 f1 ep 104/120 loss 0.5479 val_f1 0.5084 lr 5.64e-05 28.0s *
+6465.7s	138	seresnet34 f1 ep 105/120 loss 0.5473 val_f1 0.5023 lr 4.97e-05 27.9s
+6605.5s	139	seresnet34 f1 ep 110/120 loss 0.5372 val_f1 0.4995 lr 2.22e-05 28.0s
+6745.7s	140	seresnet34 f1 ep 115/120 loss 0.5355 val_f1 0.4990 lr 5.59e-06 28.0s
+6773.7s	141	seresnet34 f1 ep 116/120 loss 0.5354 val_f1 0.5026 lr 3.58e-06 28.0s
+6801.6s	142	seresnet34 f1 ep 117/120 loss 0.5363 val_f1 0.5014 lr 2.01e-06 28.0s
+6829.6s	143	seresnet34 f1 ep 118/120 loss 0.5316 val_f1 0.5021 lr 1.00e-06 27.9s
+6857.5s	144	seresnet34 f1 ep 119/120 loss 0.5347 val_f1 0.5027 lr 1.00e-06 28.0s
+6885.5s	145	seresnet34 f1 ep 120/120 loss 0.5333 val_f1 0.4967 lr 1.00e-06 28.0s
+6887.4s	146	seresnet34 f1: best ep 104 val 0.5084; 8-view TTA ...
+6925.2s	147	seresnet34 f1: TTA val 0.5154 (56.8 min)
+6925.6s	148	
+6925.6s	149	========================================================================
+6925.6s	150	[seresnet34] FOLD 2  train=7926  val=1982  (elapsed 113.8m)
+6925.6s	151	========================================================================
+6926.2s	152	params 24.26M
+6954.2s	153	seresnet34 f2 ep 01/120 loss 3.9876 val_f1 0.0742 lr 4.80e-04 28.0s *
+6982.3s	154	seresnet34 f2 ep 02/120 loss 3.7774 val_f1 0.0951 lr 7.20e-04 28.1s *
+7010.3s	155	seresnet34 f2 ep 03/120 loss 3.6197 val_f1 0.0981 lr 9.60e-04 28.0s *
+7038.3s	156	seresnet34 f2 ep 04/120 loss 3.5262 val_f1 0.1339 lr 1.20e-03 28.0s *
+7066.3s	157	seresnet34 f2 ep 05/120 loss 3.4516 val_f1 0.0982 lr 1.20e-03 28.0s
+7122.4s	158	seresnet34 f2 ep 07/120 loss 3.1680 val_f1 0.1368 lr 1.20e-03 28.0s *
+7150.4s	159	seresnet34 f2 ep 08/120 loss 3.0613 val_f1 0.1664 lr 1.20e-03 28.1s *
+7178.5s	160	seresnet34 f2 ep 09/120 loss 3.0666 val_f1 0.1753 lr 1.20e-03 28.1s *
+7206.5s	161	seresnet34 f2 ep 10/120 loss 3.0690 val_f1 0.2131 lr 1.19e-03 28.0s *
+7234.5s	162	seresnet34 f2 ep 11/120 loss 2.9804 val_f1 0.2356 lr 1.19e-03 28.0s *
+7262.5s	163	seresnet34 f2 ep 12/120 loss 2.9107 val_f1 0.2891 lr 1.19e-03 28.0s *
+7290.5s	164	seresnet34 f2 ep 13/120 loss 2.8472 val_f1 0.3199 lr 1.19e-03 28.0s *
+7346.6s	165	seresnet34 f2 ep 15/120 loss 2.6577 val_f1 0.3429 lr 1.18e-03 28.1s *
+7374.7s	166	seresnet34 f2 ep 16/120 loss 2.6611 val_f1 0.3633 lr 1.17e-03 28.1s *
+7402.8s	167	seresnet34 f2 ep 17/120 loss 2.6397 val_f1 0.3751 lr 1.17e-03 28.1s *
+7430.9s	168	seresnet34 f2 ep 18/120 loss 2.5142 val_f1 0.4129 lr 1.16e-03 28.1s *
+7487.2s	169	seresnet34 f2 ep 20/120 loss 2.4322 val_f1 0.4151 lr 1.15e-03 28.2s *
+7515.4s	170	seresnet34 f2 ep 21/120 loss 2.4312 val_f1 0.4368 lr 1.14e-03 28.2s *
+7571.6s	171	seresnet34 f2 ep 23/120 loss 2.3007 val_f1 0.4402 lr 1.13e-03 28.1s *
+7599.7s	172	seresnet34 f2 ep 24/120 loss 2.3189 val_f1 0.4472 lr 1.12e-03 28.1s *
+7627.9s	173	seresnet34 f2 ep 25/120 loss 2.1672 val_f1 0.4579 lr 1.11e-03 28.2s *
+7656.0s	174	seresnet34 f2 ep 26/120 loss 2.2214 val_f1 0.4690 lr 1.10e-03 28.2s *
+7712.4s	175	seresnet34 f2 ep 28/120 loss 2.0748 val_f1 0.4813 lr 1.09e-03 28.2s *
+7768.8s	176	seresnet34 f2 ep 30/120 loss 2.0224 val_f1 0.4824 lr 1.07e-03 28.2s *
+7853.3s	177	seresnet34 f2 ep 33/120 loss 1.9268 val_f1 0.4829 lr 1.03e-03 28.2s *
+7909.5s	178	seresnet34 f2 ep 35/120 loss 1.8503 val_f1 0.4785 lr 1.01e-03 28.2s
+7993.8s	179	seresnet34 f2 ep 38/120 loss 1.7384 val_f1 0.4846 lr 9.72e-04 28.1s *
+8022.0s	180	seresnet34 f2 ep 39/120 loss 1.6080 val_f1 0.4873 lr 9.59e-04 28.2s *
+8050.1s	181	seresnet34 f2 ep 40/120 loss 1.6352 val_f1 0.4862 lr 9.46e-04 28.1s
+8134.6s	182	seresnet34 f2 ep 43/120 loss 1.7203 val_f1 0.4970 lr 9.05e-04 28.2s *
+8190.8s	183	seresnet34 f2 ep 45/120 loss 1.4484 val_f1 0.4840 lr 8.76e-04 28.1s
+8331.2s	184	seresnet34 f2 ep 50/120 loss 1.2721 val_f1 0.4846 lr 8.01e-04 28.2s
+8472.2s	185	seresnet34 f2 ep 55/120 loss 1.2560 val_f1 0.4972 lr 7.22e-04 28.2s *
+8612.7s	186	seresnet34 f2 ep 60/120 loss 1.1180 val_f1 0.4815 lr 6.41e-04 28.1s
+8752.6s	187	seresnet34 f2 ep 65/120 loss 1.1619 val_f1 0.4918 lr 5.59e-04 28.0s
+8780.7s	188	seresnet34 f2 ep 66/120 loss 1.1051 val_f1 0.4996 lr 5.43e-04 28.0s *
+8892.6s	189	seresnet34 f2 ep 70/120 loss 1.0615 val_f1 0.4853 lr 4.78e-04 28.0s
+9032.5s	190	seresnet34 f2 ep 75/120 loss 0.9989 val_f1 0.4878 lr 3.99e-04 28.0s
+9172.3s	191	seresnet34 f2 ep 80/120 loss 0.9188 val_f1 0.5002 lr 3.24e-04 28.0s *
+9312.3s	192	seresnet34 f2 ep 85/120 loss 0.8477 val_f1 0.4861 lr 2.54e-04 28.0s
+9452.2s	193	seresnet34 f2 ep 90/120 loss 1.0113 val_f1 0.4900 lr 1.90e-04 28.0s
+9592.2s	194	seresnet34 f2 ep 95/120 loss 0.9018 val_f1 0.4873 lr 1.35e-04 28.0s
+9732.0s	195	seresnet34 f2 ep 100/120 loss 0.5545 val_f1 0.4889 lr 8.73e-05 27.9s
+9871.7s	196	seresnet34 f2 ep 105/120 loss 0.5428 val_f1 0.4914 lr 4.97e-05 28.0s
+10012.1s	197	seresnet34 f2 ep 110/120 loss 0.5404 val_f1 0.4876 lr 2.22e-05 28.0s
+10152.0s	198	seresnet34 f2 ep 115/120 loss 0.5346 val_f1 0.4895 lr 5.59e-06 28.0s
+10180.0s	199	seresnet34 f2 ep 116/120 loss 0.5352 val_f1 0.4955 lr 3.58e-06 28.0s
+10208.1s	200	seresnet34 f2 ep 117/120 loss 0.5311 val_f1 0.4902 lr 2.01e-06 28.1s
+10236.2s	201	seresnet34 f2 ep 118/120 loss 0.5307 val_f1 0.4912 lr 1.00e-06 28.1s
+10264.2s	202	seresnet34 f2 ep 119/120 loss 0.5334 val_f1 0.4935 lr 1.00e-06 28.0s
+10292.3s	203	seresnet34 f2 ep 120/120 loss 0.5302 val_f1 0.4909 lr 1.00e-06 28.1s
+10294.2s	204	seresnet34 f2: best ep 80 val 0.5002; 8-view TTA ...
+10332.1s	205	seresnet34 f2: TTA val 0.4975 (56.8 min)
+10332.4s	206	
+10332.4s	207	========================================================================
+10332.4s	208	[seresnet34] FOLD 3  train=7927  val=1981  (elapsed 170.6m)
+10332.4s	209	========================================================================
+10333.1s	210	params 24.26M
+10361.4s	211	seresnet34 f3 ep 01/120 loss 4.0124 val_f1 0.0764 lr 4.80e-04 28.3s *
+10389.4s	212	seresnet34 f3 ep 02/120 loss 3.8301 val_f1 0.1172 lr 7.20e-04 28.0s *
+10417.3s	213	seresnet34 f3 ep 03/120 loss 3.6662 val_f1 0.1168 lr 9.60e-04 27.9s
+10445.2s	214	seresnet34 f3 ep 04/120 loss 3.5549 val_f1 0.1195 lr 1.20e-03 28.0s *
+10473.1s	215	seresnet34 f3 ep 05/120 loss 3.4296 val_f1 0.1180 lr 1.20e-03 27.9s
+10557.0s	216	seresnet34 f3 ep 08/120 loss 3.0769 val_f1 0.1764 lr 1.20e-03 28.0s *
+10585.0s	217	seresnet34 f3 ep 09/120 loss 3.1202 val_f1 0.2314 lr 1.20e-03 28.0s *
+10613.0s	218	seresnet34 f3 ep 10/120 loss 3.0684 val_f1 0.2687 lr 1.19e-03 28.0s *
+10641.0s	219	seresnet34 f3 ep 11/120 loss 2.9659 val_f1 0.3153 lr 1.19e-03 28.0s *
+10669.1s	220	seresnet34 f3 ep 12/120 loss 2.8727 val_f1 0.3339 lr 1.19e-03 28.0s *
+10697.1s	221	seresnet34 f3 ep 13/120 loss 2.8262 val_f1 0.3507 lr 1.19e-03 28.0s *
+10753.1s	222	seresnet34 f3 ep 15/120 loss 2.6480 val_f1 0.3762 lr 1.18e-03 28.0s *
+10809.0s	223	seresnet34 f3 ep 17/120 loss 2.5229 val_f1 0.4097 lr 1.17e-03 28.0s *
+10837.0s	224	seresnet34 f3 ep 18/120 loss 2.6036 val_f1 0.4281 lr 1.16e-03 28.1s *
+10865.1s	225	seresnet34 f3 ep 19/120 loss 2.4176 val_f1 0.4386 lr 1.16e-03 28.1s *
+10893.3s	226	seresnet34 f3 ep 20/120 loss 2.4215 val_f1 0.4603 lr 1.15e-03 28.1s *
+10921.4s	227	seresnet34 f3 ep 21/120 loss 2.3409 val_f1 0.4624 lr 1.14e-03 28.2s *
+10977.8s	228	seresnet34 f3 ep 23/120 loss 2.3097 val_f1 0.4655 lr 1.13e-03 28.2s *
+11005.9s	229	seresnet34 f3 ep 24/120 loss 2.2348 val_f1 0.4698 lr 1.12e-03 28.1s *
+11034.0s	230	seresnet34 f3 ep 25/120 loss 2.3078 val_f1 0.4686 lr 1.11e-03 28.1s
+11062.2s	231	seresnet34 f3 ep 26/120 loss 2.1506 val_f1 0.4733 lr 1.10e-03 28.1s *
+11090.3s	232	seresnet34 f3 ep 27/120 loss 2.0010 val_f1 0.4753 lr 1.09e-03 28.1s *
+11118.4s	233	seresnet34 f3 ep 28/120 loss 2.0349 val_f1 0.4764 lr 1.09e-03 28.2s *
+11146.6s	234	seresnet34 f3 ep 29/120 loss 2.0459 val_f1 0.4902 lr 1.08e-03 28.2s *
+11174.8s	235	seresnet34 f3 ep 30/120 loss 1.9384 val_f1 0.4911 lr 1.07e-03 28.2s *
+11259.3s	236	seresnet34 f3 ep 33/120 loss 1.7870 val_f1 0.5011 lr 1.03e-03 28.2s *
+11287.4s	237	seresnet34 f3 ep 34/120 loss 1.6754 val_f1 0.5019 lr 1.02e-03 28.1s *
+11315.5s	238	seresnet34 f3 ep 35/120 loss 1.7915 val_f1 0.5024 lr 1.01e-03 28.1s *
+11343.6s	239	seresnet34 f3 ep 36/120 loss 1.7756 val_f1 0.5113 lr 9.97e-04 28.1s *
+11456.0s	240	seresnet34 f3 ep 40/120 loss 1.5826 val_f1 0.5037 lr 9.46e-04 28.0s
+11596.0s	241	seresnet34 f3 ep 45/120 loss 1.4070 val_f1 0.5057 lr 8.76e-04 28.0s
+11708.7s	242	seresnet34 f3 ep 49/120 loss 1.4122 val_f1 0.5159 lr 8.16e-04 28.3s *
+11736.9s	243	seresnet34 f3 ep 50/120 loss 1.3372 val_f1 0.5016 lr 8.01e-04 28.1s
+11877.4s	244	seresnet34 f3 ep 55/120 loss 1.2311 val_f1 0.5007 lr 7.22e-04 28.1s
+12018.3s	245	seresnet34 f3 ep 60/120 loss 1.2133 val_f1 0.4972 lr 6.41e-04 28.3s
+12158.7s	246	seresnet34 f3 ep 65/120 loss 1.1400 val_f1 0.5030 lr 5.59e-04 28.1s
+12299.5s	247	seresnet34 f3 ep 70/120 loss 1.1184 val_f1 0.5018 lr 4.78e-04 28.3s
+12440.4s	248	seresnet34 f3 ep 75/120 loss 0.9018 val_f1 0.5017 lr 3.99e-04 28.1s
+12581.2s	249	seresnet34 f3 ep 80/120 loss 0.9425 val_f1 0.5020 lr 3.24e-04 28.2s
+12722.2s	250	seresnet34 f3 ep 85/120 loss 0.9273 val_f1 0.5030 lr 2.54e-04 28.2s
+12862.5s	251	seresnet34 f3 ep 90/120 loss 0.8287 val_f1 0.5036 lr 1.90e-04 28.0s
+13002.4s	252	seresnet34 f3 ep 95/120 loss 0.8114 val_f1 0.5021 lr 1.35e-04 28.0s
+13142.2s	253	seresnet34 f3 ep 100/120 loss 0.5433 val_f1 0.5033 lr 8.73e-05 28.0s
+13281.9s	254	seresnet34 f3 ep 105/120 loss 0.5342 val_f1 0.5080 lr 4.97e-05 28.0s
+13421.6s	255	seresnet34 f3 ep 110/120 loss 0.5296 val_f1 0.5022 lr 2.22e-05 27.9s
+13561.5s	256	seresnet34 f3 ep 115/120 loss 0.5274 val_f1 0.5059 lr 5.59e-06 28.0s
+13589.6s	257	seresnet34 f3 ep 116/120 loss 0.5331 val_f1 0.5047 lr 3.58e-06 28.1s
+13617.6s	258	seresnet34 f3 ep 117/120 loss 0.5249 val_f1 0.5020 lr 2.01e-06 28.0s
+13645.7s	259	seresnet34 f3 ep 118/120 loss 0.5242 val_f1 0.5030 lr 1.00e-06 28.0s
+13673.7s	260	seresnet34 f3 ep 119/120 loss 0.5251 val_f1 0.5060 lr 1.00e-06 28.0s
+13701.7s	261	seresnet34 f3 ep 120/120 loss 0.5305 val_f1 0.5050 lr 1.00e-06 28.0s
+13703.6s	262	seresnet34 f3: best ep 49 val 0.5159; 8-view TTA ...
+13741.4s	263	seresnet34 f3: TTA val 0.5123 (56.8 min)
+13741.7s	264	
+13741.7s	265	========================================================================
+13741.7s	266	[seresnet34] FOLD 4  train=7927  val=1981  (elapsed 227.4m)
+13741.7s	267	========================================================================
+13742.4s	268	params 24.26M
+13770.4s	269	seresnet34 f4 ep 01/120 loss 4.0195 val_f1 0.0729 lr 4.80e-04 28.0s *
+13798.5s	270	seresnet34 f4 ep 02/120 loss 3.8110 val_f1 0.0908 lr 7.20e-04 28.1s *
+13826.5s	271	seresnet34 f4 ep 03/120 loss 3.6465 val_f1 0.0930 lr 9.60e-04 28.1s *
+13854.6s	272	seresnet34 f4 ep 04/120 loss 3.5291 val_f1 0.1052 lr 1.20e-03 28.1s *
+13882.6s	273	seresnet34 f4 ep 05/120 loss 3.4100 val_f1 0.0695 lr 1.20e-03 28.0s
+13938.8s	274	seresnet34 f4 ep 07/120 loss 3.1522 val_f1 0.1431 lr 1.20e-03 28.1s *
+13994.8s	275	seresnet34 f4 ep 09/120 loss 3.0698 val_f1 0.1901 lr 1.20e-03 28.0s *
+14023.0s	276	seresnet34 f4 ep 10/120 loss 3.0058 val_f1 0.2112 lr 1.19e-03 28.2s *
+14051.4s	277	seresnet34 f4 ep 11/120 loss 2.9442 val_f1 0.2808 lr 1.19e-03 28.4s *
+14079.2s	278	seresnet34 f4 ep 12/120 loss 2.8868 val_f1 0.3166 lr 1.19e-03 27.9s *
+14107.5s	279	seresnet34 f4 ep 13/120 loss 2.8004 val_f1 0.3210 lr 1.19e-03 28.2s *
+14135.9s	280	seresnet34 f4 ep 14/120 loss 2.7871 val_f1 0.3334 lr 1.18e-03 28.4s *
+14163.8s	281	seresnet34 f4 ep 15/120 loss 2.7571 val_f1 0.3449 lr 1.18e-03 27.9s *
+14192.2s	282	seresnet34 f4 ep 16/120 loss 2.6545 val_f1 0.3588 lr 1.17e-03 28.4s *
+14220.2s	283	seresnet34 f4 ep 17/120 loss 2.6552 val_f1 0.3707 lr 1.17e-03 28.0s *
+14248.5s	284	seresnet34 f4 ep 18/120 loss 2.5646 val_f1 0.3958 lr 1.16e-03 28.3s *
+14304.7s	285	seresnet34 f4 ep 20/120 loss 2.4184 val_f1 0.3961 lr 1.15e-03 28.2s *
+14332.9s	286	seresnet34 f4 ep 21/120 loss 2.3632 val_f1 0.4124 lr 1.14e-03 28.2s *
+14360.9s	287	seresnet34 f4 ep 22/120 loss 2.3464 val_f1 0.4270 lr 1.14e-03 28.0s *
+14417.1s	288	seresnet34 f4 ep 24/120 loss 2.3103 val_f1 0.4397 lr 1.12e-03 27.9s *
+14445.4s	289	seresnet34 f4 ep 25/120 loss 2.2451 val_f1 0.4432 lr 1.11e-03 28.3s *
+14473.6s	290	seresnet34 f4 ep 26/120 loss 2.1648 val_f1 0.4496 lr 1.10e-03 28.2s *
+14530.0s	291	seresnet34 f4 ep 28/120 loss 2.0898 val_f1 0.4674 lr 1.09e-03 28.3s *
+14586.3s	292	seresnet34 f4 ep 30/120 loss 2.0384 val_f1 0.4532 lr 1.07e-03 28.4s
+14614.3s	293	seresnet34 f4 ep 31/120 loss 1.9051 val_f1 0.4679 lr 1.05e-03 28.0s *
+14642.5s	294	seresnet34 f4 ep 32/120 loss 1.8584 val_f1 0.4734 lr 1.04e-03 28.2s *
+14698.7s	295	seresnet34 f4 ep 34/120 loss 1.8623 val_f1 0.4773 lr 1.02e-03 28.0s *
+14727.0s	296	seresnet34 f4 ep 35/120 loss 1.7624 val_f1 0.4806 lr 1.01e-03 28.3s *
+14783.3s	297	seresnet34 f4 ep 37/120 loss 1.7363 val_f1 0.4876 lr 9.85e-04 28.3s *
+14811.3s	298	seresnet34 f4 ep 38/120 loss 1.6883 val_f1 0.4878 lr 9.72e-04 28.0s *
+14867.6s	299	seresnet34 f4 ep 40/120 loss 1.6149 val_f1 0.4856 lr 9.46e-04 28.3s
+14980.0s	300	seresnet34 f4 ep 44/120 loss 1.4895 val_f1 0.4883 lr 8.90e-04 28.3s *
+15008.0s	301	seresnet34 f4 ep 45/120 loss 1.5789 val_f1 0.4888 lr 8.76e-04 28.1s *
+15036.2s	302	seresnet34 f4 ep 46/120 loss 1.4536 val_f1 0.4956 lr 8.61e-04 28.2s *
+15148.7s	303	seresnet34 f4 ep 50/120 loss 1.3922 val_f1 0.4928 lr 8.01e-04 27.9s
+15289.4s	304	seresnet34 f4 ep 55/120 loss 1.2722 val_f1 0.4884 lr 7.22e-04 28.0s
+15317.7s	305	seresnet34 f4 ep 56/120 loss 1.3303 val_f1 0.4975 lr 7.06e-04 28.4s *
+15430.1s	306	seresnet34 f4 ep 60/120 loss 1.2365 val_f1 0.4978 lr 6.41e-04 28.0s *
+15458.5s	307	seresnet34 f4 ep 61/120 loss 1.2698 val_f1 0.5003 lr 6.25e-04 28.4s *
+15570.9s	308	seresnet34 f4 ep 65/120 loss 1.1556 val_f1 0.4817 lr 5.59e-04 28.1s
+15711.7s	309	seresnet34 f4 ep 70/120 loss 0.9731 val_f1 0.4999 lr 4.78e-04 28.3s
+15852.2s	310	seresnet34 f4 ep 75/120 loss 0.9015 val_f1 0.4966 lr 3.99e-04 28.3s
+15992.8s	311	seresnet34 f4 ep 80/120 loss 1.0645 val_f1 0.4952 lr 3.24e-04 28.3s
+16133.4s	312	seresnet34 f4 ep 85/120 loss 0.9376 val_f1 0.4932 lr 2.54e-04 28.1s
+16274.0s	313	seresnet34 f4 ep 90/120 loss 0.8234 val_f1 0.4960 lr 1.90e-04 28.0s
+16414.7s	314	seresnet34 f4 ep 95/120 loss 1.0113 val_f1 0.4925 lr 1.35e-04 27.9s
+16555.0s	315	seresnet34 f4 ep 100/120 loss 0.5616 val_f1 0.4980 lr 8.73e-05 27.9s
+16611.2s	316	seresnet34 f4 ep 102/120 loss 0.5558 val_f1 0.5056 lr 7.11e-05 28.0s *
+16639.4s	317	seresnet34 f4 ep 103/120 loss 0.5560 val_f1 0.5070 lr 6.35e-05 28.3s *
+16695.5s	318	seresnet34 f4 ep 105/120 loss 0.5507 val_f1 0.5033 lr 4.97e-05 28.1s
+16835.9s	319	seresnet34 f4 ep 110/120 loss 0.5436 val_f1 0.4983 lr 2.22e-05 28.1s
+16976.3s	320	seresnet34 f4 ep 115/120 loss 0.5444 val_f1 0.5001 lr 5.59e-06 28.2s
+17004.2s	321	seresnet34 f4 ep 116/120 loss 0.5366 val_f1 0.4936 lr 3.58e-06 27.9s
+17032.3s	322	seresnet34 f4 ep 117/120 loss 0.5370 val_f1 0.4983 lr 2.01e-06 28.1s
+17060.4s	323	seresnet34 f4 ep 118/120 loss 0.5383 val_f1 0.4999 lr 1.00e-06 28.1s
+17088.4s	324	seresnet34 f4 ep 119/120 loss 0.5420 val_f1 0.5021 lr 1.00e-06 28.0s
+17116.7s	325	seresnet34 f4 ep 120/120 loss 0.5371 val_f1 0.4976 lr 1.00e-06 28.4s
+17118.6s	326	seresnet34 f4: best ep 103 val 0.5070; 8-view TTA ...
+17156.0s	327	seresnet34 f4: TTA val 0.5170 (56.9 min)
+17156.3s	328	
+17156.3s	329	========================================================================
+17156.3s	330	[convnext] FOLD 0  train=7926  val=1982  (elapsed 284.3m)
+17156.3s	331	========================================================================
+17156.7s	332	params 13.44M
+17199.4s	333	convnext f0 ep 01/120 loss 3.8240 val_f1 0.1016 lr 4.80e-04 42.6s *
+17226.2s	334	convnext f0 ep 02/120 loss 3.6105 val_f1 0.1178 lr 7.20e-04 26.9s *
+17253.1s	335	convnext f0 ep 03/120 loss 3.4862 val_f1 0.0763 lr 9.60e-04 26.8s
+17279.9s	336	convnext f0 ep 04/120 loss 3.3564 val_f1 0.0643 lr 1.20e-03 26.8s
+17306.8s	337	convnext f0 ep 05/120 loss 3.2789 val_f1 0.0543 lr 1.20e-03 26.9s
+17441.4s	338	convnext f0 ep 10/120 loss 2.9478 val_f1 0.1917 lr 1.19e-03 27.1s *
+17468.3s	339	convnext f0 ep 11/120 loss 2.8772 val_f1 0.2590 lr 1.19e-03 26.9s *
+17522.3s	340	convnext f0 ep 13/120 loss 2.7788 val_f1 0.3292 lr 1.19e-03 27.0s *
+17549.1s	341	convnext f0 ep 14/120 loss 2.6082 val_f1 0.3435 lr 1.18e-03 26.8s *
+17576.2s	342	convnext f0 ep 15/120 loss 2.6774 val_f1 0.3554 lr 1.18e-03 27.1s *
+17603.1s	343	convnext f0 ep 16/120 loss 2.5698 val_f1 0.3845 lr 1.17e-03 26.9s *
+17630.1s	344	convnext f0 ep 17/120 loss 2.4652 val_f1 0.3898 lr 1.17e-03 27.0s *
+17683.9s	345	convnext f0 ep 19/120 loss 2.3914 val_f1 0.4196 lr 1.16e-03 26.8s *
+17711.0s	346	convnext f0 ep 20/120 loss 2.4108 val_f1 0.4109 lr 1.15e-03 27.0s
+17737.8s	347	convnext f0 ep 21/120 loss 2.2847 val_f1 0.4349 lr 1.14e-03 26.9s *
+17764.8s	348	convnext f0 ep 22/120 loss 2.2339 val_f1 0.4367 lr 1.14e-03 26.9s *
+17791.8s	349	convnext f0 ep 23/120 loss 2.2047 val_f1 0.4461 lr 1.13e-03 27.0s *
+17818.6s	350	convnext f0 ep 24/120 loss 2.1276 val_f1 0.4491 lr 1.12e-03 26.9s *
+17845.7s	351	convnext f0 ep 25/120 loss 2.0099 val_f1 0.4429 lr 1.11e-03 27.1s
+17872.6s	352	convnext f0 ep 26/120 loss 2.0274 val_f1 0.4598 lr 1.10e-03 26.9s *
+17899.6s	353	convnext f0 ep 27/120 loss 2.0729 val_f1 0.4814 lr 1.09e-03 27.1s *
+17953.5s	354	convnext f0 ep 29/120 loss 1.9175 val_f1 0.4872 lr 1.08e-03 26.9s *
+17980.6s	355	convnext f0 ep 30/120 loss 1.8097 val_f1 0.4876 lr 1.07e-03 27.1s *
+18061.5s	356	convnext f0 ep 33/120 loss 1.6508 val_f1 0.4973 lr 1.03e-03 27.0s *
+18115.5s	357	convnext f0 ep 35/120 loss 1.4956 val_f1 0.5030 lr 1.01e-03 27.2s *
+18223.1s	358	convnext f0 ep 39/120 loss 1.4252 val_f1 0.5071 lr 9.59e-04 26.9s *
+18250.2s	359	convnext f0 ep 40/120 loss 1.4452 val_f1 0.5040 lr 9.46e-04 27.1s
+18385.2s	360	convnext f0 ep 45/120 loss 1.2804 val_f1 0.4992 lr 8.76e-04 27.2s
+18519.8s	361	convnext f0 ep 50/120 loss 1.0620 val_f1 0.4977 lr 8.01e-04 27.0s
+18654.7s	362	convnext f0 ep 55/120 loss 0.9762 val_f1 0.4841 lr 7.22e-04 27.0s
+18788.8s	363	convnext f0 ep 60/120 loss 0.9066 val_f1 0.4931 lr 6.41e-04 26.8s
+18923.0s	364	convnext f0 ep 65/120 loss 0.9070 val_f1 0.5044 lr 5.59e-04 26.8s
+19057.2s	365	convnext f0 ep 70/120 loss 0.8217 val_f1 0.4976 lr 4.78e-04 26.8s
+19191.3s	366	convnext f0 ep 75/120 loss 0.9466 val_f1 0.4904 lr 3.99e-04 26.8s
+19325.3s	367	convnext f0 ep 80/120 loss 0.7952 val_f1 0.5001 lr 3.24e-04 26.8s
+19459.5s	368	convnext f0 ep 85/120 loss 0.9384 val_f1 0.4933 lr 2.54e-04 26.8s
+19593.7s	369	convnext f0 ep 90/120 loss 0.7679 val_f1 0.4953 lr 1.90e-04 26.8s
+19727.9s	370	convnext f0 ep 95/120 loss 0.7358 val_f1 0.4994 lr 1.35e-04 26.8s
+19861.9s	371	convnext f0 ep 100/120 loss 0.4619 val_f1 0.5032 lr 8.73e-05 26.8s
+19996.1s	372	convnext f0 ep 105/120 loss 0.4569 val_f1 0.5016 lr 4.97e-05 26.9s
+20130.2s	373	convnext f0 ep 110/120 loss 0.4552 val_f1 0.5065 lr 2.22e-05 26.8s
+20264.3s	374	convnext f0 ep 115/120 loss 0.4538 val_f1 0.5013 lr 5.59e-06 26.8s
+20291.2s	375	convnext f0 ep 116/120 loss 0.4529 val_f1 0.5056 lr 3.58e-06 26.9s
+20318.0s	376	convnext f0 ep 117/120 loss 0.4516 val_f1 0.5045 lr 2.01e-06 26.8s
+20344.8s	377	convnext f0 ep 118/120 loss 0.4535 val_f1 0.5021 lr 1.00e-06 26.8s
+20371.7s	378	convnext f0 ep 119/120 loss 0.4533 val_f1 0.5042 lr 1.00e-06 26.8s
+20398.5s	379	convnext f0 ep 120/120 loss 0.4532 val_f1 0.4989 lr 1.00e-06 26.9s
+20400.5s	380	convnext f0: best ep 39 val 0.5071; 8-view TTA ...
+20443.7s	381	convnext f0: TTA val 0.5155 (54.8 min)
+20443.9s	382	
+20443.9s	383	========================================================================
+20443.9s	384	[convnext] FOLD 1  train=7926  val=1982  (elapsed 339.1m)
+20443.9s	385	========================================================================
+20444.4s	386	params 13.44M
+20471.2s	387	convnext f1 ep 01/120 loss 3.8180 val_f1 0.1042 lr 4.80e-04 26.9s *
+20498.1s	388	convnext f1 ep 02/120 loss 3.6080 val_f1 0.1488 lr 7.20e-04 26.9s *
+20524.8s	389	convnext f1 ep 03/120 loss 3.4811 val_f1 0.1182 lr 9.60e-04 26.8s
+20551.6s	390	convnext f1 ep 04/120 loss 3.3886 val_f1 0.0643 lr 1.20e-03 26.8s
+20578.4s	391	convnext f1 ep 05/120 loss 3.2576 val_f1 0.0602 lr 1.20e-03 26.8s
+20712.5s	392	convnext f1 ep 10/120 loss 2.8978 val_f1 0.1962 lr 1.19e-03 26.9s *
+20739.3s	393	convnext f1 ep 11/120 loss 2.8467 val_f1 0.2350 lr 1.19e-03 26.9s *
+20766.2s	394	convnext f1 ep 12/120 loss 2.7563 val_f1 0.2949 lr 1.19e-03 26.9s *
+20793.1s	395	convnext f1 ep 13/120 loss 2.7920 val_f1 0.3140 lr 1.19e-03 26.9s *
+20820.0s	396	convnext f1 ep 14/120 loss 2.6993 val_f1 0.3291 lr 1.18e-03 26.9s *
+20846.9s	397	convnext f1 ep 15/120 loss 2.6197 val_f1 0.3705 lr 1.18e-03 26.9s *
+20873.8s	398	convnext f1 ep 16/120 loss 2.6171 val_f1 0.3767 lr 1.17e-03 26.9s *
+20927.5s	399	convnext f1 ep 18/120 loss 2.3250 val_f1 0.4054 lr 1.16e-03 26.9s *
+20981.2s	400	convnext f1 ep 20/120 loss 2.3567 val_f1 0.4224 lr 1.15e-03 26.9s *
+21061.9s	401	convnext f1 ep 23/120 loss 2.1746 val_f1 0.4391 lr 1.13e-03 26.9s *
+21088.7s	402	convnext f1 ep 24/120 loss 2.1714 val_f1 0.4403 lr 1.12e-03 26.9s *
+21115.6s	403	convnext f1 ep 25/120 loss 2.1482 val_f1 0.4656 lr 1.11e-03 26.9s *
+21142.5s	404	convnext f1 ep 26/120 loss 1.9975 val_f1 0.4688 lr 1.10e-03 26.8s *
+21196.2s	405	convnext f1 ep 28/120 loss 1.8812 val_f1 0.4760 lr 1.09e-03 26.9s *
+21249.9s	406	convnext f1 ep 30/120 loss 1.7127 val_f1 0.4779 lr 1.07e-03 26.9s *
+21276.8s	407	convnext f1 ep 31/120 loss 1.7628 val_f1 0.4814 lr 1.05e-03 26.9s *
+21330.6s	408	convnext f1 ep 33/120 loss 1.5613 val_f1 0.4978 lr 1.03e-03 26.8s *
+21384.4s	409	convnext f1 ep 35/120 loss 1.5103 val_f1 0.4869 lr 1.01e-03 27.0s
+21518.8s	410	convnext f1 ep 40/120 loss 1.4058 val_f1 0.4702 lr 9.46e-04 26.8s
+21653.0s	411	convnext f1 ep 45/120 loss 1.1544 val_f1 0.4861 lr 8.76e-04 26.8s
+21706.7s	412	convnext f1 ep 47/120 loss 1.3213 val_f1 0.4985 lr 8.47e-04 26.9s *
+21787.2s	413	convnext f1 ep 50/120 loss 0.9899 val_f1 0.4914 lr 8.01e-04 26.8s
+21894.5s	414	convnext f1 ep 54/120 loss 1.1047 val_f1 0.5001 lr 7.38e-04 26.8s *
+21921.3s	415	convnext f1 ep 55/120 loss 1.0757 val_f1 0.5004 lr 7.22e-04 26.9s *
+21975.0s	416	convnext f1 ep 57/120 loss 0.9807 val_f1 0.5018 lr 6.90e-04 26.8s *
+22055.4s	417	convnext f1 ep 60/120 loss 1.0061 val_f1 0.4921 lr 6.41e-04 26.8s
+22189.4s	418	convnext f1 ep 65/120 loss 0.8458 val_f1 0.4996 lr 5.59e-04 26.8s
+22323.5s	419	convnext f1 ep 70/120 loss 0.8510 val_f1 0.4917 lr 4.78e-04 26.9s
+22377.2s	420	convnext f1 ep 72/120 loss 0.8857 val_f1 0.5032 lr 4.46e-04 26.9s *
+22457.7s	421	convnext f1 ep 75/120 loss 0.7201 val_f1 0.4921 lr 3.99e-04 26.8s
+22538.2s	422	convnext f1 ep 78/120 loss 0.8862 val_f1 0.5057 lr 3.53e-04 26.9s *
+22591.8s	423	convnext f1 ep 80/120 loss 0.7314 val_f1 0.5027 lr 3.24e-04 26.8s
+22672.3s	424	convnext f1 ep 83/120 loss 0.7098 val_f1 0.5106 lr 2.81e-04 26.8s *
+22726.0s	425	convnext f1 ep 85/120 loss 0.7268 val_f1 0.5060 lr 2.54e-04 26.8s
+22860.0s	426	convnext f1 ep 90/120 loss 0.7819 val_f1 0.5070 lr 1.90e-04 26.8s
+22994.1s	427	convnext f1 ep 95/120 loss 0.7897 val_f1 0.5004 lr 1.35e-04 26.8s
+23074.6s	428	convnext f1 ep 98/120 loss 0.4634 val_f1 0.5112 lr 1.05e-04 26.9s *
+23128.2s	429	convnext f1 ep 100/120 loss 0.4616 val_f1 0.5054 lr 8.73e-05 26.8s
+23262.2s	430	convnext f1 ep 105/120 loss 0.4587 val_f1 0.5050 lr 4.97e-05 26.8s
+23396.4s	431	convnext f1 ep 110/120 loss 0.4529 val_f1 0.5075 lr 2.22e-05 26.8s
+23530.5s	432	convnext f1 ep 115/120 loss 0.4542 val_f1 0.5079 lr 5.59e-06 26.8s
+23557.3s	433	convnext f1 ep 116/120 loss 0.4531 val_f1 0.5079 lr 3.58e-06 26.8s
+23584.1s	434	convnext f1 ep 117/120 loss 0.4512 val_f1 0.5039 lr 2.01e-06 26.8s
+23610.9s	435	convnext f1 ep 118/120 loss 0.4541 val_f1 0.5104 lr 1.00e-06 26.8s
+23637.7s	436	convnext f1 ep 119/120 loss 0.4546 val_f1 0.5020 lr 1.00e-06 26.8s
+23664.5s	437	convnext f1 ep 120/120 loss 0.4526 val_f1 0.5095 lr 1.00e-06 26.8s
+23666.5s	438	convnext f1: best ep 98 val 0.5112; 8-view TTA ...
+23706.0s	439	convnext f1: TTA val 0.5099 (54.4 min)
+23706.3s	440	
+23706.3s	441	========================================================================
+23706.3s	442	[convnext] FOLD 2  train=7926  val=1982  (elapsed 393.5m)
+23706.3s	443	========================================================================
+23706.7s	444	params 13.44M
+23733.5s	445	convnext f2 ep 01/120 loss 3.8130 val_f1 0.0718 lr 4.80e-04 26.8s *
+23760.4s	446	convnext f2 ep 02/120 loss 3.6259 val_f1 0.1168 lr 7.20e-04 26.8s *
+23787.2s	447	convnext f2 ep 03/120 loss 3.4899 val_f1 0.0764 lr 9.60e-04 26.8s
+23814.0s	448	convnext f2 ep 04/120 loss 3.3781 val_f1 0.0639 lr 1.20e-03 26.8s
+23840.8s	449	convnext f2 ep 05/120 loss 3.3058 val_f1 0.0467 lr 1.20e-03 26.8s
+23948.0s	450	convnext f2 ep 09/120 loss 2.9690 val_f1 0.1230 lr 1.20e-03 26.9s *
+23974.9s	451	convnext f2 ep 10/120 loss 2.9615 val_f1 0.1846 lr 1.19e-03 26.9s *
+24001.8s	452	convnext f2 ep 11/120 loss 2.8362 val_f1 0.2358 lr 1.19e-03 26.9s *
+24028.6s	453	convnext f2 ep 12/120 loss 2.7868 val_f1 0.3005 lr 1.19e-03 26.9s *
+24055.5s	454	convnext f2 ep 13/120 loss 2.7017 val_f1 0.3158 lr 1.19e-03 26.8s *
+24082.3s	455	convnext f2 ep 14/120 loss 2.6734 val_f1 0.3339 lr 1.18e-03 26.8s *
+24109.1s	456	convnext f2 ep 15/120 loss 2.5919 val_f1 0.3567 lr 1.18e-03 26.8s *
+24162.8s	457	convnext f2 ep 17/120 loss 2.5822 val_f1 0.3766 lr 1.17e-03 26.8s *
+24189.6s	458	convnext f2 ep 18/120 loss 2.4553 val_f1 0.3802 lr 1.16e-03 26.8s *
+24216.4s	459	convnext f2 ep 19/120 loss 2.3980 val_f1 0.3867 lr 1.16e-03 26.8s *
+24243.2s	460	convnext f2 ep 20/120 loss 2.3232 val_f1 0.4314 lr 1.15e-03 26.8s *
+24270.1s	461	convnext f2 ep 21/120 loss 2.2969 val_f1 0.4385 lr 1.14e-03 26.8s *
+24350.5s	462	convnext f2 ep 24/120 loss 2.1251 val_f1 0.4415 lr 1.12e-03 26.9s *
+24377.4s	463	convnext f2 ep 25/120 loss 2.1006 val_f1 0.4486 lr 1.11e-03 26.8s *
+24404.2s	464	convnext f2 ep 26/120 loss 2.0958 val_f1 0.4548 lr 1.10e-03 26.8s *
+24431.0s	465	convnext f2 ep 27/120 loss 1.9877 val_f1 0.4768 lr 1.09e-03 26.9s *
+24458.0s	466	convnext f2 ep 28/120 loss 1.9802 val_f1 0.4795 lr 1.09e-03 26.9s *
+24511.6s	467	convnext f2 ep 30/120 loss 1.8997 val_f1 0.4763 lr 1.07e-03 26.9s
+24538.7s	468	convnext f2 ep 31/120 loss 1.7919 val_f1 0.4804 lr 1.05e-03 27.1s *
+24619.2s	469	convnext f2 ep 34/120 loss 1.6073 val_f1 0.4868 lr 1.02e-03 26.9s *
+24646.0s	470	convnext f2 ep 35/120 loss 1.5276 val_f1 0.4901 lr 1.01e-03 26.8s *
+24753.6s	471	convnext f2 ep 39/120 loss 1.3492 val_f1 0.4903 lr 9.59e-04 26.9s *
+24780.5s	472	convnext f2 ep 40/120 loss 1.4221 val_f1 0.4800 lr 9.46e-04 27.0s
+24807.4s	473	convnext f2 ep 41/120 loss 1.2337 val_f1 0.4917 lr 9.32e-04 26.9s *
+24834.3s	474	convnext f2 ep 42/120 loss 1.3387 val_f1 0.4934 lr 9.19e-04 26.9s *
+24861.3s	475	convnext f2 ep 43/120 loss 1.2800 val_f1 0.4947 lr 9.05e-04 27.0s *
+24915.4s	476	convnext f2 ep 45/120 loss 1.3114 val_f1 0.5044 lr 8.76e-04 27.0s *
+25049.8s	477	convnext f2 ep 50/120 loss 1.2161 val_f1 0.4984 lr 8.01e-04 26.8s
+25184.3s	478	convnext f2 ep 55/120 loss 0.9303 val_f1 0.4837 lr 7.22e-04 26.9s
+25318.5s	479	convnext f2 ep 60/120 loss 0.8948 val_f1 0.4902 lr 6.41e-04 26.8s
+25318.7s	480	time budget reached inside convnext fold 2 at ep 61
+25320.4s	481	convnext f2: best ep 45 val 0.5044; 8-view TTA ...
+25359.9s	482	convnext f2: TTA val 0.4990 (27.6 min)
+25360.3s	483	time budget reached before convnext fold 3
+25360.3s	484	time budget reached before densenet121 fold 0
+25360.3s	485	time budget reached before highres_resnet fold 0
+25360.3s	486	training stage done after 421.1 min
+25360.4s	487	pseudo-label skipped by config or time budget
+25360.5s	488	seresnet34 fold 0 (base): TTA val_f1=0.5030
+25360.5s	489	seresnet34 fold 1 (base): TTA val_f1=0.5154
+25360.6s	490	seresnet34 fold 2 (base): TTA val_f1=0.4975
+25360.6s	491	seresnet34 fold 3 (base): TTA val_f1=0.5123
+25360.6s	492	seresnet34 fold 4 (base): TTA val_f1=0.5170
+25360.6s	493	=> seresnet34: 5/5 folds, raw OOF=0.5094
+25360.6s	494	
+25360.6s	495	convnext fold 0 (base): TTA val_f1=0.5155
+25360.6s	496	convnext fold 1 (base): TTA val_f1=0.5099
+25360.6s	497	convnext fold 2 (base): TTA val_f1=0.4990
+25360.6s	498	=> convnext: 3/5 folds, raw OOF=0.5090
+25360.6s	499	
+25360.7s	500	ensemble weights: {'seresnet34': np.float64(0.5), 'convnext': np.float64(0.5)}
+25360.7s	501	blended joint OOF macro-F1: 0.5232
+25361.1s	502	fused OOF macro-F1 (alpha_mat=0.40, alpha_cond=0.45): 0.5341
+25361.5s	503	OOF plain 0.5341 | prior_adj(tau=0.00) 0.5341 | sinkhorn(tau=0.6) 0.5316 | hier(tau=0.6) 0.5315
+25361.5s	504	OOF material_acc 0.7600 | condition_acc 0.7198
+25361.5s	505	hier material counts: [329, 332, 336, 339, 368, 337, 349, 276, 316, 343] target: [320, 342, 345, 340, 356, 345, 359, 282, 310, 326]
+25361.5s	506	
+25361.5s	507	selected: plain | OOF 0.5341
+25361.5s	508	rows: 3325 unique ids: 3325 label range: 0 19
+25361.5s	509	test pred counts: [184, 134, 156, 177, 191, 131, 176, 158, 223, 157, 135, 193, 160, 199, 147, 133, 143, 157, 175, 196]
+25361.5s	510	format gate: OK against sample_submission.csv
+25361.6s	511	saved arrays: /kaggle/working/v4_fixed/oof_arrays.npz
+25361.6s	512	
+25361.6s	513	classification report (OOF, fused):
+25361.6s	514	                          precision    recall  f1-score   support
+25361.6s	515	
+25361.6s	516	            glass_defect     0.5082    0.5571    0.5315       499
+25361.6s	517	         glass_no_defect     0.5143    0.4737    0.4932       456
+25361.6s	518	           rubber_defect     0.5009    0.4891    0.4949       550
+25361.6s	519	        rubber_no_defect     0.3764    0.3683    0.3723       467
+25361.6s	520	     hard_plastic_defect     0.5245    0.5632    0.5432       609
+25361.6s	521	  hard_plastic_no_defect     0.4157    0.3524    0.3814       420
+25361.6s	522	      wood_coated_defect     0.5314    0.5037    0.5172       538
+25361.6s	523	   wood_coated_no_defect     0.5010    0.5232    0.5119       474
+25361.6s	524	    wood_uncoated_defect     0.6105    0.6184    0.6144       621
+25361.6s	525	 wood_uncoated_no_defect     0.5265    0.5385    0.5324       442
+25361.6s	526	            cable_defect     0.5703    0.5980    0.5838       495
+25361.6s	527	         cable_no_defect     0.5891    0.6523    0.6191       532
+25361.6s	528	        cardboard_defect     0.7010    0.7418    0.7208       550
+25361.6s	529	     cardboard_no_defect     0.6769    0.6821    0.6795       519
+25361.6s	530	     metal_coated_defect     0.4916    0.4505    0.4702       455
+25361.6s	531	  metal_coated_no_defect     0.4274    0.4052    0.4160       385
+25361.6s	532	   metal_uncoated_defect     0.4709    0.3992    0.4321       486
+25361.6s	533	metal_uncoated_no_defect     0.4171    0.4142    0.4156       437
+25361.6s	534	          textile_defect     0.6694    0.6736    0.6715       484
+25361.6s	535	       textile_no_defect     0.6597    0.7055    0.6818       489
+25361.6s	536	
+25361.6s	537	                accuracy                         0.5429      9908
+25361.6s	538	               macro avg     0.5341    0.5355    0.5341      9908
+25361.6s	539	            weighted avg     0.5397    0.5429    0.5406      9908
+25361.6s	540	
+25361.6s	541	
+25361.6s	542	DONE. submission.csv written to /kaggle/working
+25367.6s	543	/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\|'
+25367.6s	544	  cells[i][c] = re.sub('\\\\\|', '|', cell)
+25367.7s	545	/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\_'
+25367.7s	546	  text = re.sub(r'_', '\_', text) # Escape underscores in display text
+25368.5s	547	[NbConvertApp] Converting notebook __notebook__.ipynb to notebook
+25368.6s	548	[NbConvertApp] Writing 115313 bytes to __notebook__.ipynb
+25371.3s	549	[NbConvertApp] Converting notebook __notebook__.ipynb to html
+25372.1s	550	[NbConvertApp] Writing 667593 bytes to __results__.html
+
+
+score --0.40685
+
+outputs:
+device: cuda | debug: False | run_tag: v4_fixed
+gpu[0]: Tesla T4 (15.6 GB)
+gpu[1]: Tesla T4 (15.6 GB)
+train 9908  test 3325  classes 20
+class counts: [499, 456, 550, 467, 609, 420, 538, 474, 621, 442, 495, 532, 550, 519, 455, 385, 486, 437, 484, 489]
+run dir: /kaggle/working/v4_fixed
+fold sizes: [1982, 1982, 1982, 1981, 1981]
+
+loading train ...
+  loaded 3000 / 9908
+  loaded 6000 / 9908
+  loaded 9000 / 9908
+loading test ...
+  loaded 3000 / 3325
+loaded in 64.7s | train (9908, 3, 224, 224) | test (3325, 3, 224, 224)
+mean (float64): [0.5481, 0.5037, 0.4518] std: [0.2106, 0.2011, 0.2083]
+X_train cached on GPU VRAM (1.49 GB, free 14.0 GB)
+
+
+========================================================================
+[seresnet34] FOLD 0  train=7926  val=1982  (elapsed 0.0m)
+========================================================================
+params 24.26M
+seresnet34 f0 ep 01/120 loss 4.0193 val_f1 0.0586 lr 4.80e-04 35.2s *
+seresnet34 f0 ep 02/120 loss 3.8321 val_f1 0.0985 lr 7.20e-04 26.9s *
+seresnet34 f0 ep 03/120 loss 3.6912 val_f1 0.1205 lr 9.60e-04 28.4s *
+seresnet34 f0 ep 04/120 loss 3.6055 val_f1 0.0899 lr 1.20e-03 28.8s
+seresnet34 f0 ep 05/120 loss 3.5140 val_f1 0.1060 lr 1.20e-03 27.5s
+seresnet34 f0 ep 07/120 loss 3.2470 val_f1 0.1337 lr 1.20e-03 28.3s *
+seresnet34 f0 ep 08/120 loss 3.1386 val_f1 0.1859 lr 1.20e-03 28.0s *
+seresnet34 f0 ep 09/120 loss 3.1330 val_f1 0.2000 lr 1.20e-03 27.9s *
+seresnet34 f0 ep 10/120 loss 3.0594 val_f1 0.2256 lr 1.19e-03 28.1s *
+seresnet34 f0 ep 11/120 loss 3.0342 val_f1 0.2524 lr 1.19e-03 28.2s *
+seresnet34 f0 ep 12/120 loss 2.9401 val_f1 0.2698 lr 1.19e-03 28.0s *
+seresnet34 f0 ep 13/120 loss 2.8555 val_f1 0.3268 lr 1.19e-03 28.3s *
+seresnet34 f0 ep 14/120 loss 2.8165 val_f1 0.3314 lr 1.18e-03 28.0s *
+seresnet34 f0 ep 15/120 loss 2.7749 val_f1 0.3490 lr 1.18e-03 27.9s *
+seresnet34 f0 ep 16/120 loss 2.6818 val_f1 0.3763 lr 1.17e-03 28.3s *
+seresnet34 f0 ep 18/120 loss 2.5643 val_f1 0.4015 lr 1.16e-03 27.9s *
+seresnet34 f0 ep 19/120 loss 2.5247 val_f1 0.4135 lr 1.16e-03 28.0s *
+seresnet34 f0 ep 20/120 loss 2.4822 val_f1 0.4246 lr 1.15e-03 28.1s *
+seresnet34 f0 ep 22/120 loss 2.4002 val_f1 0.4353 lr 1.14e-03 28.0s *
+seresnet34 f0 ep 23/120 loss 2.4111 val_f1 0.4473 lr 1.13e-03 28.1s *
+seresnet34 f0 ep 24/120 loss 2.3427 val_f1 0.4537 lr 1.12e-03 28.4s *
+seresnet34 f0 ep 25/120 loss 2.3496 val_f1 0.4570 lr 1.11e-03 28.0s *
+seresnet34 f0 ep 26/120 loss 2.2113 val_f1 0.4579 lr 1.10e-03 28.0s *
+seresnet34 f0 ep 27/120 loss 2.1426 val_f1 0.4607 lr 1.09e-03 28.2s *
+seresnet34 f0 ep 28/120 loss 2.2319 val_f1 0.4648 lr 1.09e-03 28.2s *
+seresnet34 f0 ep 30/120 loss 2.0230 val_f1 0.4874 lr 1.07e-03 28.0s *
+seresnet34 f0 ep 32/120 loss 1.9642 val_f1 0.4876 lr 1.04e-03 28.3s *
+seresnet34 f0 ep 35/120 loss 1.8943 val_f1 0.4933 lr 1.01e-03 28.3s *
+seresnet34 f0 ep 38/120 loss 1.7671 val_f1 0.4975 lr 9.72e-04 28.2s *
+seresnet34 f0 ep 40/120 loss 1.6636 val_f1 0.5007 lr 9.46e-04 28.2s *
+seresnet34 f0 ep 43/120 loss 1.6038 val_f1 0.5009 lr 9.05e-04 28.3s *
+seresnet34 f0 ep 45/120 loss 1.6415 val_f1 0.4958 lr 8.76e-04 27.9s
+seresnet34 f0 ep 46/120 loss 1.6052 val_f1 0.5032 lr 8.61e-04 28.1s *
+seresnet34 f0 ep 50/120 loss 1.4954 val_f1 0.4983 lr 8.01e-04 28.3s
+seresnet34 f0 ep 53/120 loss 1.2547 val_f1 0.5039 lr 7.54e-04 28.5s *
+seresnet34 f0 ep 55/120 loss 1.3860 val_f1 0.4998 lr 7.22e-04 28.0s
+seresnet34 f0 ep 58/120 loss 1.2879 val_f1 0.5042 lr 6.74e-04 27.8s *
+seresnet34 f0 ep 60/120 loss 1.2783 val_f1 0.5013 lr 6.41e-04 28.3s
+seresnet34 f0 ep 63/120 loss 1.2926 val_f1 0.5070 lr 5.92e-04 28.3s *
+seresnet34 f0 ep 65/120 loss 1.0551 val_f1 0.4967 lr 5.59e-04 28.0s
+seresnet34 f0 ep 70/120 loss 1.2694 val_f1 0.4946 lr 4.78e-04 28.2s
+seresnet34 f0 ep 75/120 loss 0.8895 val_f1 0.4847 lr 3.99e-04 27.8s
+seresnet34 f0 ep 80/120 loss 1.0240 val_f1 0.4893 lr 3.24e-04 28.2s
+seresnet34 f0 ep 85/120 loss 1.0518 val_f1 0.4909 lr 2.54e-04 28.1s
+seresnet34 f0 ep 90/120 loss 1.0350 val_f1 0.5001 lr 1.90e-04 28.1s
+seresnet34 f0 ep 95/120 loss 0.8989 val_f1 0.5002 lr 1.35e-04 28.1s
+seresnet34 f0 ep 100/120 loss 0.5626 val_f1 0.4987 lr 8.73e-05 28.1s
+seresnet34 f0 ep 105/120 loss 0.5525 val_f1 0.5064 lr 4.97e-05 28.0s
+seresnet34 f0 ep 110/120 loss 0.5452 val_f1 0.4970 lr 2.22e-05 28.0s
+seresnet34 f0 ep 115/120 loss 0.5444 val_f1 0.4955 lr 5.59e-06 28.0s
+seresnet34 f0 ep 116/120 loss 0.5391 val_f1 0.4958 lr 3.58e-06 28.1s
+seresnet34 f0 ep 117/120 loss 0.5375 val_f1 0.4974 lr 2.01e-06 28.1s
+seresnet34 f0 ep 118/120 loss 0.5417 val_f1 0.4957 lr 1.00e-06 28.0s
+seresnet34 f0 ep 119/120 loss 0.5454 val_f1 0.4966 lr 1.00e-06 27.9s
+seresnet34 f0 ep 120/120 loss 0.5390 val_f1 0.4972 lr 1.00e-06 27.9s
+seresnet34 f0: best ep 63 val 0.5070; 8-view TTA ...
+seresnet34 f0: TTA val 0.5030 (56.9 min)
+
+========================================================================
+[seresnet34] FOLD 1  train=7926  val=1982  (elapsed 57.0m)
+========================================================================
+params 24.26M
+seresnet34 f1 ep 01/120 loss 4.0167 val_f1 0.0716 lr 4.80e-04 28.0s *
+seresnet34 f1 ep 02/120 loss 3.8162 val_f1 0.0967 lr 7.20e-04 28.1s *
+seresnet34 f1 ep 03/120 loss 3.6585 val_f1 0.1299 lr 9.60e-04 28.0s *
+seresnet34 f1 ep 04/120 loss 3.5417 val_f1 0.1139 lr 1.20e-03 28.0s
+seresnet34 f1 ep 05/120 loss 3.4338 val_f1 0.1027 lr 1.20e-03 28.0s
+seresnet34 f1 ep 09/120 loss 3.0911 val_f1 0.1670 lr 1.20e-03 28.0s *
+seresnet34 f1 ep 10/120 loss 2.9930 val_f1 0.2553 lr 1.19e-03 28.0s *
+seresnet34 f1 ep 11/120 loss 2.9145 val_f1 0.2877 lr 1.19e-03 28.0s *
+seresnet34 f1 ep 12/120 loss 2.8704 val_f1 0.2975 lr 1.19e-03 28.1s *
+seresnet34 f1 ep 13/120 loss 2.8239 val_f1 0.3336 lr 1.19e-03 28.1s *
+seresnet34 f1 ep 14/120 loss 2.7793 val_f1 0.3619 lr 1.18e-03 28.1s *
+seresnet34 f1 ep 15/120 loss 2.7616 val_f1 0.3737 lr 1.18e-03 28.2s *
+seresnet34 f1 ep 17/120 loss 2.5731 val_f1 0.4023 lr 1.17e-03 28.1s *
+seresnet34 f1 ep 18/120 loss 2.5176 val_f1 0.4129 lr 1.16e-03 28.1s *
+seresnet34 f1 ep 19/120 loss 2.5144 val_f1 0.4146 lr 1.16e-03 28.1s *
+seresnet34 f1 ep 20/120 loss 2.4199 val_f1 0.4189 lr 1.15e-03 28.1s *
+seresnet34 f1 ep 21/120 loss 2.4099 val_f1 0.4261 lr 1.14e-03 28.1s *
+seresnet34 f1 ep 23/120 loss 2.2905 val_f1 0.4382 lr 1.13e-03 28.1s *
+seresnet34 f1 ep 24/120 loss 2.1961 val_f1 0.4604 lr 1.12e-03 28.1s *
+seresnet34 f1 ep 25/120 loss 2.1717 val_f1 0.4605 lr 1.11e-03 28.1s *
+seresnet34 f1 ep 26/120 loss 2.0908 val_f1 0.4606 lr 1.10e-03 28.2s *
+seresnet34 f1 ep 27/120 loss 2.0522 val_f1 0.4790 lr 1.09e-03 28.2s *
+seresnet34 f1 ep 30/120 loss 2.0411 val_f1 0.4557 lr 1.07e-03 28.1s
+seresnet34 f1 ep 31/120 loss 2.0153 val_f1 0.4794 lr 1.05e-03 28.2s *
+seresnet34 f1 ep 32/120 loss 1.9780 val_f1 0.4826 lr 1.04e-03 28.2s *
+seresnet34 f1 ep 33/120 loss 1.8361 val_f1 0.4836 lr 1.03e-03 28.2s *
+seresnet34 f1 ep 34/120 loss 1.8432 val_f1 0.4883 lr 1.02e-03 28.2s *
+seresnet34 f1 ep 35/120 loss 1.7863 val_f1 0.4855 lr 1.01e-03 28.1s
+seresnet34 f1 ep 36/120 loss 1.7129 val_f1 0.4934 lr 9.97e-04 28.1s *
+seresnet34 f1 ep 40/120 loss 1.6793 val_f1 0.4760 lr 9.46e-04 27.9s
+seresnet34 f1 ep 44/120 loss 1.4427 val_f1 0.4978 lr 8.90e-04 28.1s *
+seresnet34 f1 ep 45/120 loss 1.6302 val_f1 0.4880 lr 8.76e-04 28.0s
+seresnet34 f1 ep 46/120 loss 1.5499 val_f1 0.5003 lr 8.61e-04 28.1s *
+seresnet34 f1 ep 50/120 loss 1.3612 val_f1 0.5055 lr 8.01e-04 28.1s *
+seresnet34 f1 ep 55/120 loss 1.3354 val_f1 0.4970 lr 7.22e-04 28.1s
+seresnet34 f1 ep 60/120 loss 1.1330 val_f1 0.4989 lr 6.41e-04 28.2s
+seresnet34 f1 ep 65/120 loss 1.2083 val_f1 0.4987 lr 5.59e-04 28.2s
+seresnet34 f1 ep 70/120 loss 1.0675 val_f1 0.5048 lr 4.78e-04 28.1s
+seresnet34 f1 ep 75/120 loss 1.0512 val_f1 0.4956 lr 3.99e-04 28.0s
+seresnet34 f1 ep 80/120 loss 0.9957 val_f1 0.4964 lr 3.24e-04 28.0s
+seresnet34 f1 ep 85/120 loss 0.9617 val_f1 0.4902 lr 2.54e-04 27.9s
+seresnet34 f1 ep 90/120 loss 0.7977 val_f1 0.5017 lr 1.90e-04 28.1s
+seresnet34 f1 ep 95/120 loss 1.0140 val_f1 0.4980 lr 1.35e-04 28.0s
+seresnet34 f1 ep 98/120 loss 0.5589 val_f1 0.5073 lr 1.05e-04 28.0s *
+seresnet34 f1 ep 100/120 loss 0.5574 val_f1 0.5026 lr 8.73e-05 28.1s
+seresnet34 f1 ep 104/120 loss 0.5479 val_f1 0.5084 lr 5.64e-05 28.0s *
+seresnet34 f1 ep 105/120 loss 0.5473 val_f1 0.5023 lr 4.97e-05 27.9s
+seresnet34 f1 ep 110/120 loss 0.5372 val_f1 0.4995 lr 2.22e-05 28.0s
+seresnet34 f1 ep 115/120 loss 0.5355 val_f1 0.4990 lr 5.59e-06 28.0s
+seresnet34 f1 ep 116/120 loss 0.5354 val_f1 0.5026 lr 3.58e-06 28.0s
+seresnet34 f1 ep 117/120 loss 0.5363 val_f1 0.5014 lr 2.01e-06 28.0s
+seresnet34 f1 ep 118/120 loss 0.5316 val_f1 0.5021 lr 1.00e-06 27.9s
+seresnet34 f1 ep 119/120 loss 0.5347 val_f1 0.5027 lr 1.00e-06 28.0s
+seresnet34 f1 ep 120/120 loss 0.5333 val_f1 0.4967 lr 1.00e-06 28.0s
+seresnet34 f1: best ep 104 val 0.5084; 8-view TTA ...
+seresnet34 f1: TTA val 0.5154 (56.8 min)
+
+========================================================================
+[seresnet34] FOLD 2  train=7926  val=1982  (elapsed 113.8m)
+========================================================================
+params 24.26M
+seresnet34 f2 ep 01/120 loss 3.9876 val_f1 0.0742 lr 4.80e-04 28.0s *
+seresnet34 f2 ep 02/120 loss 3.7774 val_f1 0.0951 lr 7.20e-04 28.1s *
+seresnet34 f2 ep 03/120 loss 3.6197 val_f1 0.0981 lr 9.60e-04 28.0s *
+seresnet34 f2 ep 04/120 loss 3.5262 val_f1 0.1339 lr 1.20e-03 28.0s *
+seresnet34 f2 ep 05/120 loss 3.4516 val_f1 0.0982 lr 1.20e-03 28.0s
+seresnet34 f2 ep 07/120 loss 3.1680 val_f1 0.1368 lr 1.20e-03 28.0s *
+seresnet34 f2 ep 08/120 loss 3.0613 val_f1 0.1664 lr 1.20e-03 28.1s *
+seresnet34 f2 ep 09/120 loss 3.0666 val_f1 0.1753 lr 1.20e-03 28.1s *
+seresnet34 f2 ep 10/120 loss 3.0690 val_f1 0.2131 lr 1.19e-03 28.0s *
+seresnet34 f2 ep 11/120 loss 2.9804 val_f1 0.2356 lr 1.19e-03 28.0s *
+seresnet34 f2 ep 12/120 loss 2.9107 val_f1 0.2891 lr 1.19e-03 28.0s *
+seresnet34 f2 ep 13/120 loss 2.8472 val_f1 0.3199 lr 1.19e-03 28.0s *
+seresnet34 f2 ep 15/120 loss 2.6577 val_f1 0.3429 lr 1.18e-03 28.1s *
+seresnet34 f2 ep 16/120 loss 2.6611 val_f1 0.3633 lr 1.17e-03 28.1s *
+seresnet34 f2 ep 17/120 loss 2.6397 val_f1 0.3751 lr 1.17e-03 28.1s *
+seresnet34 f2 ep 18/120 loss 2.5142 val_f1 0.4129 lr 1.16e-03 28.1s *
+seresnet34 f2 ep 20/120 loss 2.4322 val_f1 0.4151 lr 1.15e-03 28.2s *
+seresnet34 f2 ep 21/120 loss 2.4312 val_f1 0.4368 lr 1.14e-03 28.2s *
+seresnet34 f2 ep 23/120 loss 2.3007 val_f1 0.4402 lr 1.13e-03 28.1s *
+seresnet34 f2 ep 24/120 loss 2.3189 val_f1 0.4472 lr 1.12e-03 28.1s *
+seresnet34 f2 ep 25/120 loss 2.1672 val_f1 0.4579 lr 1.11e-03 28.2s *
+seresnet34 f2 ep 26/120 loss 2.2214 val_f1 0.4690 lr 1.10e-03 28.2s *
+seresnet34 f2 ep 28/120 loss 2.0748 val_f1 0.4813 lr 1.09e-03 28.2s *
+seresnet34 f2 ep 30/120 loss 2.0224 val_f1 0.4824 lr 1.07e-03 28.2s *
+seresnet34 f2 ep 33/120 loss 1.9268 val_f1 0.4829 lr 1.03e-03 28.2s *
+seresnet34 f2 ep 35/120 loss 1.8503 val_f1 0.4785 lr 1.01e-03 28.2s
+seresnet34 f2 ep 38/120 loss 1.7384 val_f1 0.4846 lr 9.72e-04 28.1s *
+seresnet34 f2 ep 39/120 loss 1.6080 val_f1 0.4873 lr 9.59e-04 28.2s *
+seresnet34 f2 ep 40/120 loss 1.6352 val_f1 0.4862 lr 9.46e-04 28.1s
+seresnet34 f2 ep 43/120 loss 1.7203 val_f1 0.4970 lr 9.05e-04 28.2s *
+seresnet34 f2 ep 45/120 loss 1.4484 val_f1 0.4840 lr 8.76e-04 28.1s
+seresnet34 f2 ep 50/120 loss 1.2721 val_f1 0.4846 lr 8.01e-04 28.2s
+seresnet34 f2 ep 55/120 loss 1.2560 val_f1 0.4972 lr 7.22e-04 28.2s *
+seresnet34 f2 ep 60/120 loss 1.1180 val_f1 0.4815 lr 6.41e-04 28.1s
+seresnet34 f2 ep 65/120 loss 1.1619 val_f1 0.4918 lr 5.59e-04 28.0s
+seresnet34 f2 ep 66/120 loss 1.1051 val_f1 0.4996 lr 5.43e-04 28.0s *
+seresnet34 f2 ep 70/120 loss 1.0615 val_f1 0.4853 lr 4.78e-04 28.0s
+seresnet34 f2 ep 75/120 loss 0.9989 val_f1 0.4878 lr 3.99e-04 28.0s
+seresnet34 f2 ep 80/120 loss 0.9188 val_f1 0.5002 lr 3.24e-04 28.0s *
+seresnet34 f2 ep 85/120 loss 0.8477 val_f1 0.4861 lr 2.54e-04 28.0s
+seresnet34 f2 ep 90/120 loss 1.0113 val_f1 0.4900 lr 1.90e-04 28.0s
+seresnet34 f2 ep 95/120 loss 0.9018 val_f1 0.4873 lr 1.35e-04 28.0s
+seresnet34 f2 ep 100/120 loss 0.5545 val_f1 0.4889 lr 8.73e-05 27.9s
+seresnet34 f2 ep 105/120 loss 0.5428 val_f1 0.4914 lr 4.97e-05 28.0s
+seresnet34 f2 ep 110/120 loss 0.5404 val_f1 0.4876 lr 2.22e-05 28.0s
+seresnet34 f2 ep 115/120 loss 0.5346 val_f1 0.4895 lr 5.59e-06 28.0s
+seresnet34 f2 ep 116/120 loss 0.5352 val_f1 0.4955 lr 3.58e-06 28.0s
+seresnet34 f2 ep 117/120 loss 0.5311 val_f1 0.4902 lr 2.01e-06 28.1s
+seresnet34 f2 ep 118/120 loss 0.5307 val_f1 0.4912 lr 1.00e-06 28.1s
+seresnet34 f2 ep 119/120 loss 0.5334 val_f1 0.4935 lr 1.00e-06 28.0s
+seresnet34 f2 ep 120/120 loss 0.5302 val_f1 0.4909 lr 1.00e-06 28.1s
+seresnet34 f2: best ep 80 val 0.5002; 8-view TTA ...
+seresnet34 f2: TTA val 0.4975 (56.8 min)
+
+========================================================================
+[seresnet34] FOLD 3  train=7927  val=1981  (elapsed 170.6m)
+========================================================================
+params 24.26M
+seresnet34 f3 ep 01/120 loss 4.0124 val_f1 0.0764 lr 4.80e-04 28.3s *
+seresnet34 f3 ep 02/120 loss 3.8301 val_f1 0.1172 lr 7.20e-04 28.0s *
+seresnet34 f3 ep 03/120 loss 3.6662 val_f1 0.1168 lr 9.60e-04 27.9s
+seresnet34 f3 ep 04/120 loss 3.5549 val_f1 0.1195 lr 1.20e-03 28.0s *
+seresnet34 f3 ep 05/120 loss 3.4296 val_f1 0.1180 lr 1.20e-03 27.9s
+seresnet34 f3 ep 08/120 loss 3.0769 val_f1 0.1764 lr 1.20e-03 28.0s *
+seresnet34 f3 ep 09/120 loss 3.1202 val_f1 0.2314 lr 1.20e-03 28.0s *
+seresnet34 f3 ep 10/120 loss 3.0684 val_f1 0.2687 lr 1.19e-03 28.0s *
+seresnet34 f3 ep 11/120 loss 2.9659 val_f1 0.3153 lr 1.19e-03 28.0s *
+seresnet34 f3 ep 12/120 loss 2.8727 val_f1 0.3339 lr 1.19e-03 28.0s *
+seresnet34 f3 ep 13/120 loss 2.8262 val_f1 0.3507 lr 1.19e-03 28.0s *
+seresnet34 f3 ep 15/120 loss 2.6480 val_f1 0.3762 lr 1.18e-03 28.0s *
+seresnet34 f3 ep 17/120 loss 2.5229 val_f1 0.4097 lr 1.17e-03 28.0s *
+seresnet34 f3 ep 18/120 loss 2.6036 val_f1 0.4281 lr 1.16e-03 28.1s *
+seresnet34 f3 ep 19/120 loss 2.4176 val_f1 0.4386 lr 1.16e-03 28.1s *
+seresnet34 f3 ep 20/120 loss 2.4215 val_f1 0.4603 lr 1.15e-03 28.1s *
+seresnet34 f3 ep 21/120 loss 2.3409 val_f1 0.4624 lr 1.14e-03 28.2s *
+seresnet34 f3 ep 23/120 loss 2.3097 val_f1 0.4655 lr 1.13e-03 28.2s *
+seresnet34 f3 ep 24/120 loss 2.2348 val_f1 0.4698 lr 1.12e-03 28.1s *
+seresnet34 f3 ep 25/120 loss 2.3078 val_f1 0.4686 lr 1.11e-03 28.1s
+seresnet34 f3 ep 26/120 loss 2.1506 val_f1 0.4733 lr 1.10e-03 28.1s *
+seresnet34 f3 ep 27/120 loss 2.0010 val_f1 0.4753 lr 1.09e-03 28.1s *
+seresnet34 f3 ep 28/120 loss 2.0349 val_f1 0.4764 lr 1.09e-03 28.2s *
+seresnet34 f3 ep 29/120 loss 2.0459 val_f1 0.4902 lr 1.08e-03 28.2s *
+seresnet34 f3 ep 30/120 loss 1.9384 val_f1 0.4911 lr 1.07e-03 28.2s *
+seresnet34 f3 ep 33/120 loss 1.7870 val_f1 0.5011 lr 1.03e-03 28.2s *
+seresnet34 f3 ep 34/120 loss 1.6754 val_f1 0.5019 lr 1.02e-03 28.1s *
+seresnet34 f3 ep 35/120 loss 1.7915 val_f1 0.5024 lr 1.01e-03 28.1s *
+seresnet34 f3 ep 36/120 loss 1.7756 val_f1 0.5113 lr 9.97e-04 28.1s *
+seresnet34 f3 ep 40/120 loss 1.5826 val_f1 0.5037 lr 9.46e-04 28.0s
+seresnet34 f3 ep 45/120 loss 1.4070 val_f1 0.5057 lr 8.76e-04 28.0s
+seresnet34 f3 ep 49/120 loss 1.4122 val_f1 0.5159 lr 8.16e-04 28.3s *
+seresnet34 f3 ep 50/120 loss 1.3372 val_f1 0.5016 lr 8.01e-04 28.1s
+seresnet34 f3 ep 55/120 loss 1.2311 val_f1 0.5007 lr 7.22e-04 28.1s
+seresnet34 f3 ep 60/120 loss 1.2133 val_f1 0.4972 lr 6.41e-04 28.3s
+seresnet34 f3 ep 65/120 loss 1.1400 val_f1 0.5030 lr 5.59e-04 28.1s
+seresnet34 f3 ep 70/120 loss 1.1184 val_f1 0.5018 lr 4.78e-04 28.3s
+seresnet34 f3 ep 75/120 loss 0.9018 val_f1 0.5017 lr 3.99e-04 28.1s
+seresnet34 f3 ep 80/120 loss 0.9425 val_f1 0.5020 lr 3.24e-04 28.2s
+seresnet34 f3 ep 85/120 loss 0.9273 val_f1 0.5030 lr 2.54e-04 28.2s
+seresnet34 f3 ep 90/120 loss 0.8287 val_f1 0.5036 lr 1.90e-04 28.0s
+seresnet34 f3 ep 95/120 loss 0.8114 val_f1 0.5021 lr 1.35e-04 28.0s
+seresnet34 f3 ep 100/120 loss 0.5433 val_f1 0.5033 lr 8.73e-05 28.0s
+seresnet34 f3 ep 105/120 loss 0.5342 val_f1 0.5080 lr 4.97e-05 28.0s
+seresnet34 f3 ep 110/120 loss 0.5296 val_f1 0.5022 lr 2.22e-05 27.9s
+seresnet34 f3 ep 115/120 loss 0.5274 val_f1 0.5059 lr 5.59e-06 28.0s
+seresnet34 f3 ep 116/120 loss 0.5331 val_f1 0.5047 lr 3.58e-06 28.1s
+seresnet34 f3 ep 117/120 loss 0.5249 val_f1 0.5020 lr 2.01e-06 28.0s
+seresnet34 f3 ep 118/120 loss 0.5242 val_f1 0.5030 lr 1.00e-06 28.0s
+seresnet34 f3 ep 119/120 loss 0.5251 val_f1 0.5060 lr 1.00e-06 28.0s
+seresnet34 f3 ep 120/120 loss 0.5305 val_f1 0.5050 lr 1.00e-06 28.0s
+seresnet34 f3: best ep 49 val 0.5159; 8-view TTA ...
+seresnet34 f3: TTA val 0.5123 (56.8 min)
+
+========================================================================
+[seresnet34] FOLD 4  train=7927  val=1981  (elapsed 227.4m)
+========================================================================
+params 24.26M
+seresnet34 f4 ep 01/120 loss 4.0195 val_f1 0.0729 lr 4.80e-04 28.0s *
+seresnet34 f4 ep 02/120 loss 3.8110 val_f1 0.0908 lr 7.20e-04 28.1s *
+seresnet34 f4 ep 03/120 loss 3.6465 val_f1 0.0930 lr 9.60e-04 28.1s *
+seresnet34 f4 ep 04/120 loss 3.5291 val_f1 0.1052 lr 1.20e-03 28.1s *
+seresnet34 f4 ep 05/120 loss 3.4100 val_f1 0.0695 lr 1.20e-03 28.0s
+seresnet34 f4 ep 07/120 loss 3.1522 val_f1 0.1431 lr 1.20e-03 28.1s *
+seresnet34 f4 ep 09/120 loss 3.0698 val_f1 0.1901 lr 1.20e-03 28.0s *
+seresnet34 f4 ep 10/120 loss 3.0058 val_f1 0.2112 lr 1.19e-03 28.2s *
+seresnet34 f4 ep 11/120 loss 2.9442 val_f1 0.2808 lr 1.19e-03 28.4s *
+seresnet34 f4 ep 12/120 loss 2.8868 val_f1 0.3166 lr 1.19e-03 27.9s *
+seresnet34 f4 ep 13/120 loss 2.8004 val_f1 0.3210 lr 1.19e-03 28.2s *
+seresnet34 f4 ep 14/120 loss 2.7871 val_f1 0.3334 lr 1.18e-03 28.4s *
+seresnet34 f4 ep 15/120 loss 2.7571 val_f1 0.3449 lr 1.18e-03 27.9s *
+seresnet34 f4 ep 16/120 loss 2.6545 val_f1 0.3588 lr 1.17e-03 28.4s *
+seresnet34 f4 ep 17/120 loss 2.6552 val_f1 0.3707 lr 1.17e-03 28.0s *
+seresnet34 f4 ep 18/120 loss 2.5646 val_f1 0.3958 lr 1.16e-03 28.3s *
+seresnet34 f4 ep 20/120 loss 2.4184 val_f1 0.3961 lr 1.15e-03 28.2s *
+seresnet34 f4 ep 21/120 loss 2.3632 val_f1 0.4124 lr 1.14e-03 28.2s *
+seresnet34 f4 ep 22/120 loss 2.3464 val_f1 0.4270 lr 1.14e-03 28.0s *
+seresnet34 f4 ep 24/120 loss 2.3103 val_f1 0.4397 lr 1.12e-03 27.9s *
+seresnet34 f4 ep 25/120 loss 2.2451 val_f1 0.4432 lr 1.11e-03 28.3s *
+seresnet34 f4 ep 26/120 loss 2.1648 val_f1 0.4496 lr 1.10e-03 28.2s *
+seresnet34 f4 ep 28/120 loss 2.0898 val_f1 0.4674 lr 1.09e-03 28.3s *
+seresnet34 f4 ep 30/120 loss 2.0384 val_f1 0.4532 lr 1.07e-03 28.4s
+seresnet34 f4 ep 31/120 loss 1.9051 val_f1 0.4679 lr 1.05e-03 28.0s *
+seresnet34 f4 ep 32/120 loss 1.8584 val_f1 0.4734 lr 1.04e-03 28.2s *
+seresnet34 f4 ep 34/120 loss 1.8623 val_f1 0.4773 lr 1.02e-03 28.0s *
+seresnet34 f4 ep 35/120 loss 1.7624 val_f1 0.4806 lr 1.01e-03 28.3s *
+seresnet34 f4 ep 37/120 loss 1.7363 val_f1 0.4876 lr 9.85e-04 28.3s *
+seresnet34 f4 ep 38/120 loss 1.6883 val_f1 0.4878 lr 9.72e-04 28.0s *
+seresnet34 f4 ep 40/120 loss 1.6149 val_f1 0.4856 lr 9.46e-04 28.3s
+seresnet34 f4 ep 44/120 loss 1.4895 val_f1 0.4883 lr 8.90e-04 28.3s *
+seresnet34 f4 ep 45/120 loss 1.5789 val_f1 0.4888 lr 8.76e-04 28.1s *
+seresnet34 f4 ep 46/120 loss 1.4536 val_f1 0.4956 lr 8.61e-04 28.2s *
+seresnet34 f4 ep 50/120 loss 1.3922 val_f1 0.4928 lr 8.01e-04 27.9s
+seresnet34 f4 ep 55/120 loss 1.2722 val_f1 0.4884 lr 7.22e-04 28.0s
+seresnet34 f4 ep 56/120 loss 1.3303 val_f1 0.4975 lr 7.06e-04 28.4s *
+seresnet34 f4 ep 60/120 loss 1.2365 val_f1 0.4978 lr 6.41e-04 28.0s *
+seresnet34 f4 ep 61/120 loss 1.2698 val_f1 0.5003 lr 6.25e-04 28.4s *
+seresnet34 f4 ep 65/120 loss 1.1556 val_f1 0.4817 lr 5.59e-04 28.1s
+seresnet34 f4 ep 70/120 loss 0.9731 val_f1 0.4999 lr 4.78e-04 28.3s
+seresnet34 f4 ep 75/120 loss 0.9015 val_f1 0.4966 lr 3.99e-04 28.3s
+seresnet34 f4 ep 80/120 loss 1.0645 val_f1 0.4952 lr 3.24e-04 28.3s
+seresnet34 f4 ep 85/120 loss 0.9376 val_f1 0.4932 lr 2.54e-04 28.1s
+seresnet34 f4 ep 90/120 loss 0.8234 val_f1 0.4960 lr 1.90e-04 28.0s
+seresnet34 f4 ep 95/120 loss 1.0113 val_f1 0.4925 lr 1.35e-04 27.9s
+seresnet34 f4 ep 100/120 loss 0.5616 val_f1 0.4980 lr 8.73e-05 27.9s
+seresnet34 f4 ep 102/120 loss 0.5558 val_f1 0.5056 lr 7.11e-05 28.0s *
+seresnet34 f4 ep 103/120 loss 0.5560 val_f1 0.5070 lr 6.35e-05 28.3s *
+seresnet34 f4 ep 105/120 loss 0.5507 val_f1 0.5033 lr 4.97e-05 28.1s
+seresnet34 f4 ep 110/120 loss 0.5436 val_f1 0.4983 lr 2.22e-05 28.1s
+seresnet34 f4 ep 115/120 loss 0.5444 val_f1 0.5001 lr 5.59e-06 28.2s
+seresnet34 f4 ep 116/120 loss 0.5366 val_f1 0.4936 lr 3.58e-06 27.9s
+seresnet34 f4 ep 117/120 loss 0.5370 val_f1 0.4983 lr 2.01e-06 28.1s
+seresnet34 f4 ep 118/120 loss 0.5383 val_f1 0.4999 lr 1.00e-06 28.1s
+seresnet34 f4 ep 119/120 loss 0.5420 val_f1 0.5021 lr 1.00e-06 28.0s
+seresnet34 f4 ep 120/120 loss 0.5371 val_f1 0.4976 lr 1.00e-06 28.4s
+seresnet34 f4: best ep 103 val 0.5070; 8-view TTA ...
+seresnet34 f4: TTA val 0.5170 (56.9 min)
+
+========================================================================
+[convnext] FOLD 0  train=7926  val=1982  (elapsed 284.3m)
+========================================================================
+params 13.44M
+convnext f0 ep 01/120 loss 3.8240 val_f1 0.1016 lr 4.80e-04 42.6s *
+convnext f0 ep 02/120 loss 3.6105 val_f1 0.1178 lr 7.20e-04 26.9s *
+convnext f0 ep 03/120 loss 3.4862 val_f1 0.0763 lr 9.60e-04 26.8s
+convnext f0 ep 04/120 loss 3.3564 val_f1 0.0643 lr 1.20e-03 26.8s
+convnext f0 ep 05/120 loss 3.2789 val_f1 0.0543 lr 1.20e-03 26.9s
+convnext f0 ep 10/120 loss 2.9478 val_f1 0.1917 lr 1.19e-03 27.1s *
+convnext f0 ep 11/120 loss 2.8772 val_f1 0.2590 lr 1.19e-03 26.9s *
+convnext f0 ep 13/120 loss 2.7788 val_f1 0.3292 lr 1.19e-03 27.0s *
+convnext f0 ep 14/120 loss 2.6082 val_f1 0.3435 lr 1.18e-03 26.8s *
+convnext f0 ep 15/120 loss 2.6774 val_f1 0.3554 lr 1.18e-03 27.1s *
+convnext f0 ep 16/120 loss 2.5698 val_f1 0.3845 lr 1.17e-03 26.9s *
+convnext f0 ep 17/120 loss 2.4652 val_f1 0.3898 lr 1.17e-03 27.0s *
+convnext f0 ep 19/120 loss 2.3914 val_f1 0.4196 lr 1.16e-03 26.8s *
+convnext f0 ep 20/120 loss 2.4108 val_f1 0.4109 lr 1.15e-03 27.0s
+convnext f0 ep 21/120 loss 2.2847 val_f1 0.4349 lr 1.14e-03 26.9s *
+convnext f0 ep 22/120 loss 2.2339 val_f1 0.4367 lr 1.14e-03 26.9s *
+convnext f0 ep 23/120 loss 2.2047 val_f1 0.4461 lr 1.13e-03 27.0s *
+convnext f0 ep 24/120 loss 2.1276 val_f1 0.4491 lr 1.12e-03 26.9s *
+convnext f0 ep 25/120 loss 2.0099 val_f1 0.4429 lr 1.11e-03 27.1s
+convnext f0 ep 26/120 loss 2.0274 val_f1 0.4598 lr 1.10e-03 26.9s *
+convnext f0 ep 27/120 loss 2.0729 val_f1 0.4814 lr 1.09e-03 27.1s *
+convnext f0 ep 29/120 loss 1.9175 val_f1 0.4872 lr 1.08e-03 26.9s *
+convnext f0 ep 30/120 loss 1.8097 val_f1 0.4876 lr 1.07e-03 27.1s *
+convnext f0 ep 33/120 loss 1.6508 val_f1 0.4973 lr 1.03e-03 27.0s *
+convnext f0 ep 35/120 loss 1.4956 val_f1 0.5030 lr 1.01e-03 27.2s *
+convnext f0 ep 39/120 loss 1.4252 val_f1 0.5071 lr 9.59e-04 26.9s *
+convnext f0 ep 40/120 loss 1.4452 val_f1 0.5040 lr 9.46e-04 27.1s
+convnext f0 ep 45/120 loss 1.2804 val_f1 0.4992 lr 8.76e-04 27.2s
+convnext f0 ep 50/120 loss 1.0620 val_f1 0.4977 lr 8.01e-04 27.0s
+convnext f0 ep 55/120 loss 0.9762 val_f1 0.4841 lr 7.22e-04 27.0s
+convnext f0 ep 60/120 loss 0.9066 val_f1 0.4931 lr 6.41e-04 26.8s
+convnext f0 ep 65/120 loss 0.9070 val_f1 0.5044 lr 5.59e-04 26.8s
+convnext f0 ep 70/120 loss 0.8217 val_f1 0.4976 lr 4.78e-04 26.8s
+convnext f0 ep 75/120 loss 0.9466 val_f1 0.4904 lr 3.99e-04 26.8s
+convnext f0 ep 80/120 loss 0.7952 val_f1 0.5001 lr 3.24e-04 26.8s
+convnext f0 ep 85/120 loss 0.9384 val_f1 0.4933 lr 2.54e-04 26.8s
+convnext f0 ep 90/120 loss 0.7679 val_f1 0.4953 lr 1.90e-04 26.8s
+convnext f0 ep 95/120 loss 0.7358 val_f1 0.4994 lr 1.35e-04 26.8s
+convnext f0 ep 100/120 loss 0.4619 val_f1 0.5032 lr 8.73e-05 26.8s
+convnext f0 ep 105/120 loss 0.4569 val_f1 0.5016 lr 4.97e-05 26.9s
+convnext f0 ep 110/120 loss 0.4552 val_f1 0.5065 lr 2.22e-05 26.8s
+convnext f0 ep 115/120 loss 0.4538 val_f1 0.5013 lr 5.59e-06 26.8s
+convnext f0 ep 116/120 loss 0.4529 val_f1 0.5056 lr 3.58e-06 26.9s
+convnext f0 ep 117/120 loss 0.4516 val_f1 0.5045 lr 2.01e-06 26.8s
+convnext f0 ep 118/120 loss 0.4535 val_f1 0.5021 lr 1.00e-06 26.8s
+convnext f0 ep 119/120 loss 0.4533 val_f1 0.5042 lr 1.00e-06 26.8s
+convnext f0 ep 120/120 loss 0.4532 val_f1 0.4989 lr 1.00e-06 26.9s
+convnext f0: best ep 39 val 0.5071; 8-view TTA ...
+convnext f0: TTA val 0.5155 (54.8 min)
+
+========================================================================
+[convnext] FOLD 1  train=7926  val=1982  (elapsed 339.1m)
+========================================================================
+params 13.44M
+convnext f1 ep 01/120 loss 3.8180 val_f1 0.1042 lr 4.80e-04 26.9s *
+convnext f1 ep 02/120 loss 3.6080 val_f1 0.1488 lr 7.20e-04 26.9s *
+convnext f1 ep 03/120 loss 3.4811 val_f1 0.1182 lr 9.60e-04 26.8s
+convnext f1 ep 04/120 loss 3.3886 val_f1 0.0643 lr 1.20e-03 26.8s
+convnext f1 ep 05/120 loss 3.2576 val_f1 0.0602 lr 1.20e-03 26.8s
+convnext f1 ep 10/120 loss 2.8978 val_f1 0.1962 lr 1.19e-03 26.9s *
+convnext f1 ep 11/120 loss 2.8467 val_f1 0.2350 lr 1.19e-03 26.9s *
+convnext f1 ep 12/120 loss 2.7563 val_f1 0.2949 lr 1.19e-03 26.9s *
+convnext f1 ep 13/120 loss 2.7920 val_f1 0.3140 lr 1.19e-03 26.9s *
+convnext f1 ep 14/120 loss 2.6993 val_f1 0.3291 lr 1.18e-03 26.9s *
+convnext f1 ep 15/120 loss 2.6197 val_f1 0.3705 lr 1.18e-03 26.9s *
+convnext f1 ep 16/120 loss 2.6171 val_f1 0.3767 lr 1.17e-03 26.9s *
+convnext f1 ep 18/120 loss 2.3250 val_f1 0.4054 lr 1.16e-03 26.9s *
+convnext f1 ep 20/120 loss 2.3567 val_f1 0.4224 lr 1.15e-03 26.9s *
+convnext f1 ep 23/120 loss 2.1746 val_f1 0.4391 lr 1.13e-03 26.9s *
+convnext f1 ep 24/120 loss 2.1714 val_f1 0.4403 lr 1.12e-03 26.9s *
+convnext f1 ep 25/120 loss 2.1482 val_f1 0.4656 lr 1.11e-03 26.9s *
+convnext f1 ep 26/120 loss 1.9975 val_f1 0.4688 lr 1.10e-03 26.8s *
+convnext f1 ep 28/120 loss 1.8812 val_f1 0.4760 lr 1.09e-03 26.9s *
+convnext f1 ep 30/120 loss 1.7127 val_f1 0.4779 lr 1.07e-03 26.9s *
+convnext f1 ep 31/120 loss 1.7628 val_f1 0.4814 lr 1.05e-03 26.9s *
+convnext f1 ep 33/120 loss 1.5613 val_f1 0.4978 lr 1.03e-03 26.8s *
+convnext f1 ep 35/120 loss 1.5103 val_f1 0.4869 lr 1.01e-03 27.0s
+convnext f1 ep 40/120 loss 1.4058 val_f1 0.4702 lr 9.46e-04 26.8s
+convnext f1 ep 45/120 loss 1.1544 val_f1 0.4861 lr 8.76e-04 26.8s
+convnext f1 ep 47/120 loss 1.3213 val_f1 0.4985 lr 8.47e-04 26.9s *
+convnext f1 ep 50/120 loss 0.9899 val_f1 0.4914 lr 8.01e-04 26.8s
+convnext f1 ep 54/120 loss 1.1047 val_f1 0.5001 lr 7.38e-04 26.8s *
+convnext f1 ep 55/120 loss 1.0757 val_f1 0.5004 lr 7.22e-04 26.9s *
+convnext f1 ep 57/120 loss 0.9807 val_f1 0.5018 lr 6.90e-04 26.8s *
+convnext f1 ep 60/120 loss 1.0061 val_f1 0.4921 lr 6.41e-04 26.8s
+convnext f1 ep 65/120 loss 0.8458 val_f1 0.4996 lr 5.59e-04 26.8s
+convnext f1 ep 70/120 loss 0.8510 val_f1 0.4917 lr 4.78e-04 26.9s
+convnext f1 ep 72/120 loss 0.8857 val_f1 0.5032 lr 4.46e-04 26.9s *
+convnext f1 ep 75/120 loss 0.7201 val_f1 0.4921 lr 3.99e-04 26.8s
+convnext f1 ep 78/120 loss 0.8862 val_f1 0.5057 lr 3.53e-04 26.9s *
+convnext f1 ep 80/120 loss 0.7314 val_f1 0.5027 lr 3.24e-04 26.8s
+convnext f1 ep 83/120 loss 0.7098 val_f1 0.5106 lr 2.81e-04 26.8s *
+convnext f1 ep 85/120 loss 0.7268 val_f1 0.5060 lr 2.54e-04 26.8s
+convnext f1 ep 90/120 loss 0.7819 val_f1 0.5070 lr 1.90e-04 26.8s
+convnext f1 ep 95/120 loss 0.7897 val_f1 0.5004 lr 1.35e-04 26.8s
+convnext f1 ep 98/120 loss 0.4634 val_f1 0.5112 lr 1.05e-04 26.9s *
+convnext f1 ep 100/120 loss 0.4616 val_f1 0.5054 lr 8.73e-05 26.8s
+convnext f1 ep 105/120 loss 0.4587 val_f1 0.5050 lr 4.97e-05 26.8s
+convnext f1 ep 110/120 loss 0.4529 val_f1 0.5075 lr 2.22e-05 26.8s
+convnext f1 ep 115/120 loss 0.4542 val_f1 0.5079 lr 5.59e-06 26.8s
+convnext f1 ep 116/120 loss 0.4531 val_f1 0.5079 lr 3.58e-06 26.8s
+convnext f1 ep 117/120 loss 0.4512 val_f1 0.5039 lr 2.01e-06 26.8s
+convnext f1 ep 118/120 loss 0.4541 val_f1 0.5104 lr 1.00e-06 26.8s
+convnext f1 ep 119/120 loss 0.4546 val_f1 0.5020 lr 1.00e-06 26.8s
+convnext f1 ep 120/120 loss 0.4526 val_f1 0.5095 lr 1.00e-06 26.8s
+convnext f1: best ep 98 val 0.5112; 8-view TTA ...
+convnext f1: TTA val 0.5099 (54.4 min)
+
+========================================================================
+[convnext] FOLD 2  train=7926  val=1982  (elapsed 393.5m)
+========================================================================
+params 13.44M
+convnext f2 ep 01/120 loss 3.8130 val_f1 0.0718 lr 4.80e-04 26.8s *
+convnext f2 ep 02/120 loss 3.6259 val_f1 0.1168 lr 7.20e-04 26.8s *
+convnext f2 ep 03/120 loss 3.4899 val_f1 0.0764 lr 9.60e-04 26.8s
+convnext f2 ep 04/120 loss 3.3781 val_f1 0.0639 lr 1.20e-03 26.8s
+convnext f2 ep 05/120 loss 3.3058 val_f1 0.0467 lr 1.20e-03 26.8s
+convnext f2 ep 09/120 loss 2.9690 val_f1 0.1230 lr 1.20e-03 26.9s *
+convnext f2 ep 10/120 loss 2.9615 val_f1 0.1846 lr 1.19e-03 26.9s *
+convnext f2 ep 11/120 loss 2.8362 val_f1 0.2358 lr 1.19e-03 26.9s *
+convnext f2 ep 12/120 loss 2.7868 val_f1 0.3005 lr 1.19e-03 26.9s *
+convnext f2 ep 13/120 loss 2.7017 val_f1 0.3158 lr 1.19e-03 26.8s *
+convnext f2 ep 14/120 loss 2.6734 val_f1 0.3339 lr 1.18e-03 26.8s *
+convnext f2 ep 15/120 loss 2.5919 val_f1 0.3567 lr 1.18e-03 26.8s *
+convnext f2 ep 17/120 loss 2.5822 val_f1 0.3766 lr 1.17e-03 26.8s *
+convnext f2 ep 18/120 loss 2.4553 val_f1 0.3802 lr 1.16e-03 26.8s *
+convnext f2 ep 19/120 loss 2.3980 val_f1 0.3867 lr 1.16e-03 26.8s *
+convnext f2 ep 20/120 loss 2.3232 val_f1 0.4314 lr 1.15e-03 26.8s *
+convnext f2 ep 21/120 loss 2.2969 val_f1 0.4385 lr 1.14e-03 26.8s *
+convnext f2 ep 24/120 loss 2.1251 val_f1 0.4415 lr 1.12e-03 26.9s *
+convnext f2 ep 25/120 loss 2.1006 val_f1 0.4486 lr 1.11e-03 26.8s *
+convnext f2 ep 26/120 loss 2.0958 val_f1 0.4548 lr 1.10e-03 26.8s *
+convnext f2 ep 27/120 loss 1.9877 val_f1 0.4768 lr 1.09e-03 26.9s *
+convnext f2 ep 28/120 loss 1.9802 val_f1 0.4795 lr 1.09e-03 26.9s *
+convnext f2 ep 30/120 loss 1.8997 val_f1 0.4763 lr 1.07e-03 26.9s
+convnext f2 ep 31/120 loss 1.7919 val_f1 0.4804 lr 1.05e-03 27.1s *
+convnext f2 ep 34/120 loss 1.6073 val_f1 0.4868 lr 1.02e-03 26.9s *
+convnext f2 ep 35/120 loss 1.5276 val_f1 0.4901 lr 1.01e-03 26.8s *
+convnext f2 ep 39/120 loss 1.3492 val_f1 0.4903 lr 9.59e-04 26.9s *
+convnext f2 ep 40/120 loss 1.4221 val_f1 0.4800 lr 9.46e-04 27.0s
+convnext f2 ep 41/120 loss 1.2337 val_f1 0.4917 lr 9.32e-04 26.9s *
+convnext f2 ep 42/120 loss 1.3387 val_f1 0.4934 lr 9.19e-04 26.9s *
+convnext f2 ep 43/120 loss 1.2800 val_f1 0.4947 lr 9.05e-04 27.0s *
+convnext f2 ep 45/120 loss 1.3114 val_f1 0.5044 lr 8.76e-04 27.0s *
+convnext f2 ep 50/120 loss 1.2161 val_f1 0.4984 lr 8.01e-04 26.8s
+convnext f2 ep 55/120 loss 0.9303 val_f1 0.4837 lr 7.22e-04 26.9s
+convnext f2 ep 60/120 loss 0.8948 val_f1 0.4902 lr 6.41e-04 26.8s
+time budget reached inside convnext fold 2 at ep 61
+convnext f2: best ep 45 val 0.5044; 8-view TTA ...
+convnext f2: TTA val 0.4990 (27.6 min)
+time budget reached before convnext fold 3
+time budget reached before densenet121 fold 0
+time budget reached before highres_resnet fold 0
+training stage done after 421.1 min
+
+
+pseudo-label skipped by config or time budget
+
+seresnet34 fold 0 (base): TTA val_f1=0.5030
+seresnet34 fold 1 (base): TTA val_f1=0.5154
+seresnet34 fold 2 (base): TTA val_f1=0.4975
+seresnet34 fold 3 (base): TTA val_f1=0.5123
+seresnet34 fold 4 (base): TTA val_f1=0.5170
+=> seresnet34: 5/5 folds, raw OOF=0.5094
+
+convnext fold 0 (base): TTA val_f1=0.5155
+convnext fold 1 (base): TTA val_f1=0.5099
+convnext fold 2 (base): TTA val_f1=0.4990
+=> convnext: 3/5 folds, raw OOF=0.5090
+
+ensemble weights: {'seresnet34': np.float64(0.5), 'convnext': np.float64(0.5)}
+blended joint OOF macro-F1: 0.5232
+fused OOF macro-F1 (alpha_mat=0.40, alpha_cond=0.45): 0.5341
+OOF plain 0.5341 | prior_adj(tau=0.00) 0.5341 | sinkhorn(tau=0.6) 0.5316 | hier(tau=0.6) 0.5315
+OOF material_acc 0.7600 | condition_acc 0.7198
+hier material counts: [329, 332, 336, 339, 368, 337, 349, 276, 316, 343] target: [320, 342, 345, 340, 356, 345, 359, 282, 310, 326]
+
+selected: plain | OOF 0.5341
+rows: 3325 unique ids: 3325 label range: 0 19
+test pred counts: [184, 134, 156, 177, 191, 131, 176, 158, 223, 157, 135, 193, 160, 199, 147, 133, 143, 157, 175, 196]
+format gate: OK against sample_submission.csv
+saved arrays: /kaggle/working/v4_fixed/oof_arrays.npz
+
+classification report (OOF, fused):
+                          precision    recall  f1-score   support
+
+            glass_defect     0.5082    0.5571    0.5315       499
+         glass_no_defect     0.5143    0.4737    0.4932       456
+           rubber_defect     0.5009    0.4891    0.4949       550
+        rubber_no_defect     0.3764    0.3683    0.3723       467
+     hard_plastic_defect     0.5245    0.5632    0.5432       609
+  hard_plastic_no_defect     0.4157    0.3524    0.3814       420
+      wood_coated_defect     0.5314    0.5037    0.5172       538
+   wood_coated_no_defect     0.5010    0.5232    0.5119       474
+    wood_uncoated_defect     0.6105    0.6184    0.6144       621
+ wood_uncoated_no_defect     0.5265    0.5385    0.5324       442
+            cable_defect     0.5703    0.5980    0.5838       495
+         cable_no_defect     0.5891    0.6523    0.6191       532
+        cardboard_defect     0.7010    0.7418    0.7208       550
+     cardboard_no_defect     0.6769    0.6821    0.6795       519
+     metal_coated_defect     0.4916    0.4505    0.4702       455
+  metal_coated_no_defect     0.4274    0.4052    0.4160       385
+   metal_uncoated_defect     0.4709    0.3992    0.4321       486
+metal_uncoated_no_defect     0.4171    0.4142    0.4156       437
+          textile_defect     0.6694    0.6736    0.6715       484
+       textile_no_defect     0.6597    0.7055    0.6818       489
+
+                accuracy                         0.5429      9908
+               macro avg     0.5341    0.5355    0.5341      9908
+            weighted avg     0.5397    0.5429    0.5406      9908
+
+
+DONE. submission.csv written to /kaggle/working
+
+you fucker!! , mine 7hr gpu got wasted and false hype got in your ass about 0.47-0.52 score , fuck off motherfucker
+
+Running a forensic comparison of the train/test image statistics, JPEG headers, near-duplicates, and Run 1 vs. Run 4 predictions to identify why the 0.5341 OOF score dropped to 0.40685 on the leaderboard.
+
+Inspecting the embedding and frequency statistics between the training and test images to diagnose why the 0.5341 OOF dropped to 0.40685 on the leaderboard.
+
+Testing Run 1 model confidence/entropy on validation vs. test images and checking 4x4 patch-grid domain separation to locate the exact cause of the 0.5341 -> 0.40685 drop.
+
+Comparing Run 1 model confidence and 5-fold agreement across validation and test sets while checking for any subtle inference bug.
+
+Waiting a moment for the full 9,908 × 3,325 D4-invariant duplicate and nearest-neighbor check to finish.
+
+Running an 8-orientation D4 pixel near-duplicate check across train and test images to test whether same-object bursts are leaking across folds or if something else caused the 0.5341 -> 0.40685 drop.
+
+Comparing Run 1's 5-fold agreement and predictions on validation vs. test split across material (10-way) and defect condition (2-way) to see where the 0.5341 -> 0.40685 drop is coming from.
+
+Waiting a few seconds for the full-resolution 224×224 texture, Laplacian sharpness, and anomaly-contrast comparison between train and test to finish.
+
+Checking shift-, scale-, and rotation-invariant color+texture nearest neighbors across all 9,908 train and 3,325 test images to see whether object/session leakage explains the 0.5341 OOF vs. 0.40685 LB gap.
+
+You're right to be angry — 7 hours of GPU burned for 0.40685 when OOF read 0.5341 (and I estimated 0.47–0.52) is a serious miss, and I'm not going to make excuses for it.
+
+I just ran forensic checks across the local dataset (9,908 train / 3,325 test), your Run 1 checkpoints, and train_v4.py / nppe1_v4_solution.ipynb to find out why OOF = 0.5341 dropped by -0.127 to 0.40685 on LB. Here is what the checks proved — and what still remains unresolved:
+
+1. What We Tested and Ruled Out (No Code/Format/Domain Bug Found)
+Notebook & fusion code: nppe1_v4_solution.ipynb matches train_v4.py cleanly, fuse() maps even=defect / odd=no_defect properly ([0, 19] verified), and test.csv == sample_submission.csv (3,325 IDs exact match).
+Test predictions weren't garbled/collapsed: Run 4's predicted test counts match expected train proportions (Corr = 0.759 on material counts, 0.696 on 20 classes; predicted defect fraction 50.83% vs train 53.35%) and align closely with Run 1 (results/submission.csv, Corr = 0.759).
+No large global train-vs-test shift: Train and test are virtually indistinguishable across all global and full-res statistics we tested:
+Sizes/JPEG quantization: identical (224, 224), single quant signature 21b08d5c
+4×4 patch grid HistGB AUC: 0.5250
+Full-res 224×224 edge/Laplacian/patch-variance HistGB AUC: 0.5456 ± 0.0110
+18 image+FFT stats HistGB AUC: 0.5476 ± 0.0242
+Run 1 1536-d CNN embeddings (embeddings.npz): LR AUC 0.5455–0.5579 (max |z| = 2.80)
+Shift/scale/rotation-invariant color+texture histograms (InvHist): median NN cosine 0.9797 (train→train) vs 0.9780 (test→train)
+Visual check (train_vs_test_inspect.png, nn_pairs.png): test even shares identical physical items with train (e.g., TE_2897 vs TR_18 blue-checked towel, T:17 handlebar, T:19 knitted fabric).
+2. What Did Show Up (and Why We Shouldn't Spend More GPU Blindly)
+
+Look at all 4 runs together:
+
+Run 3: LB 0.36
+Run 2: OOF 0.4508 → LB 0.39
+Run 1 (1-notebook-0.40score.txt): printed 0.4624 (unbiased Fold 0 VAL[256] F1 actually measured 0.4146) → LB 0.40
+Run 4 (v4_fixed): OOF 0.5341 → LB 0.40685
+
+Wait — this is the real red flag:
+
+In Run 4, StratifiedKFold(5) OOF rose +0.12 above Run 1 (0.4146 → 0.5341), yet LB moved only +0.00685 (0.40 → 0.40685).
+In embeddings.npz (best_model_fold_0, where both Fold 0 val and test were unseen by the Fold 0 weights):
+Very close matches (cos_dist < 0.025, where val_acc = 0.6154): val_frac = 0.055 (13/236) vs test_frac = 0.020 (30/1500) (p = 0.0003)
+Far/unseen images (cos_dist >= 0.060): val_frac = 0.110 vs test_frac = 0.202 (p = 0.0007)
+Honest gap in our diagnosis: Even that near-duplicate difference (3.5% on the 1,500-image subsample) does not by itself explain a full -0.127 drop (0.5341 → 0.40685) when train and test match on global stats (~0.55 AUC), and when other teams on the LB are reaching 0.50–0.63974. Something specifically in how v4_fixed scored 0.5341 on OOF vs 0.40685 on test (for example: X_train_t CUDA vs X_test_t CPU predict() behavior on Kaggle T4, or severe overfitting of 24M/13M models to train-specific textures over 120 epochs) is still not pinned down.
+Do NOT Burn More GPU Until We Check This First (0 GPU Cost)
+
+Before changing code or running another training job:
+
+If you download /kaggle/working/v4_fixed/oof_arrays.npz (and optionally seresnet34_best_0.pt) from your finished Kaggle Version Output and drop it into ./workspace I can compare v4_fixed's actual val vs test probability distributions, confidence/entropy, fuse() impact, and test_p vs X_test_t predictions locally with zero GPU cost so we pinpoint the exact -0.127 drop before using any more GPU quota.
+hey hydrogen , make a doc about what you changes in mine earlier notebook and why like on which findings force you to implement other things tell in detail, like before getting 0.40685 score today i came to you till mine above prompt like why your previous notebook got 0.40685 score 
+
+I created the full engineering & post-mortem document at SOLUTION_EVOLUTION_AND_DIAGNOSIS.md.
+
+Summary of What It Covers
+Score Progression (Run 1 → Run 4): Compares 1-notebook-0.40score.txt (0.40 LB), 2-notebook-0.39score.ipynb (0.39 LB), train_v3.py / make_notebook_v3.py (0.36 LB), your uploaded pre-fix v4 notebook, and train_v4.py / nppe1_v4_solution.ipynb (0.5341 OOF → 0.40685 LB).
+Findings & Exact Fixes Implemented Before Run 4:
+float32 mean/std saturation bug ([0.3037, ...] / [0.2024, ...]) → chunked float64 accumulation ([0.5481, 0.5037, 0.4518], std [0.2106, 0.2011, 0.2083]).
+Inverted condition-head polarity in v3 and pre-fix v4 ((y % 2).float() trained 1 = no_defect while fuse() read cp into defect slot 0) → corrected to 1.0 - (ya % 2).float(), plus head_mat fusion and aux_joint_hier = 0.20.
+Defect-destroying augmentations (Cutout in Run 1; rrc(0.55), GaussianBlur, grayscale, posterize/solarize, random_erase, CutMix in pre-fix v4) → GPU-vectorized D4 symmetry, gentle crop (scale=(0.84, 1.0)), lighting jitter, and mild MixUp (clean_head = 8, clean_tail = 25).
+Architecture, optimization & speed upgrades (make_stem(), tri_pool Avg + Std + Max, BatchNorm1d scaling, ndim >= 2 weight decay, ema_decay = 0.996, GPU VRAM caching, 4 architectures, nested-CV calibration, and the 420 min 25h-quota update — along with the single-GPU limitation on T4 x2).
+Today's 7-Hour Run Breakdown & Post-0.40685 Forensic Audit:
+Records exact fold/architecture outcomes (seresnet34 5/5 = 0.5094, convnext 3/5 = 0.5090, blended + fused = 0.5341), what post-run checks ruled out (no code/polarity/ID mismatch, no test class collapse, adversarial AUCs 0.5250–0.5779), what embeddings.npz showed (VAL[256] = 0.4146 on Run 1, val having 2.75× more cos_dist < 0.025 matches than test), and why downloading /kaggle/working/v4_fixed/oof_arrays.npz first is needed before spending any more GPU hours.

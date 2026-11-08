@@ -1,0 +1,1137 @@
+1. Setup & Environment Configuration¶
+We verify hardware acceleration (GPU), set deterministic random seeds for PyTorch, NumPy, and Python random, and configure global hyperparameters.
+
+import os
+import sys
+import gc
+import math
+import time
+import random
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from PIL import Image, ImageEnhance
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import f1_score, classification_report, confusion_matrix
+
+# Global Seed for Reproducibility
+def seed_everything(seed=42):
+    random.seed(seed)
+    os.environ['PYTHONHASHSEED'] = str(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = False
+        torch.backends.cudnn.benchmark = True
+
+seed_everything(42)
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f"[*] Running on device: {device}")
+if device.type == 'cuda':
+    print(f"[*] GPU Model: {torch.cuda.get_device_name(0)}")
+    print(f"[*] Memory Allocated: {torch.cuda.memory_allocated(0)/1e9:.2f} GB")
+[*] Running on device: cuda
+[*] GPU Model: Tesla T4
+[*] Memory Allocated: 0.00 GB
+2. Global Hyperparameter Configuration (CFG)
+All tunable knobs, training durations, loss weights, and paths are centrally declared here.
+
+class CFG:
+    seed = 42
+    img_size = 224
+    num_classes = 20
+    num_materials = 10
+    num_conditions = 2
+    
+    # Architecture
+    arch = "se_resnet34"      # "se_resnet18" or "se_resnet34"
+    dropout_rate = 0.3
+    
+    # Training & Optimizer
+    batch_size = 64
+    epochs = 45               # 40-45 epochs ensures full scratch convergence on 9.9k images
+    warmup_epochs = 5
+    lr = 1e-3
+    min_lr = 1e-6
+    weight_decay = 1e-2
+    label_smoothing = 0.05
+    
+    # Loss balancing weights (equalizes gradient scale across tasks)
+    weight_joint = 1.0
+    weight_mat = 0.5
+    weight_cond = 1.0
+    
+    # Validation & Inference
+    n_folds = 5
+    folds_to_train = [0, 1, 2, 3, 4]  # Train all 5 folds for maximal LB ensemble power
+    use_tta = True
+    num_workers = 2 if torch.cuda.is_available() else 0
+    use_amp = True
+    
+    # Competition-specific RGB normalization constants
+    mean = [0.5521, 0.5063, 0.4528]
+    std = [0.1644, 0.1606, 0.1587]
+
+def locate_dataset():
+    candidates = [
+        Path('/kaggle/input/competitions/nppe-1-26-t-3-dl-gen-ai'),
+        Path('/kaggle/input/nppe-1-26-t-3-dl-gen-ai'),
+        Path('./nppe-1-26-t-3-dl-gen-ai'),
+        Path('../nppe-1-26-t-3-dl-gen-ai'),
+        Path('.')
+    ]
+    for c in candidates:
+        if (c / 'train.csv').exists() and (c / 'train').is_dir():
+            return c
+    kaggle_input = Path('/kaggle/input')
+    if kaggle_input.exists():
+        for p in kaggle_input.rglob('train.csv'):
+            if (p.parent / 'train').is_dir():
+                return p.parent
+    raise FileNotFoundError("Could not find competition dataset directory with train.csv and train/")
+
+DATA_DIR = locate_dataset()
+print(f"[*] Dataset successfully detected at: {DATA_DIR}")
+[*] Dataset successfully detected at: /kaggle/input/competitions/nppe-1-26-t-3-dl-gen-ai
+3. Exploratory Data Analysis & Class Structure
+train_df = pd.read_csv(DATA_DIR / 'train.csv')
+test_df = pd.read_csv(DATA_DIR / 'test.csv')
+classes_df = pd.read_csv(DATA_DIR / 'classes.csv')
+
+print(f"[*] Training samples: {len(train_df)}")
+print(f"[*] Test samples:     {len(test_df)}")
+print(f"[*] Class definitions:\n")
+display(classes_df)
+
+# Verify mathematical mapping: label = 2 * material_idx + defect_idx
+materials = classes_df['material'].unique().tolist()
+mat2idx = {m: i for i, m in enumerate(materials)}
+cond2idx = {'defect': 0, 'no_defect': 1}
+
+for idx, row in classes_df.iterrows():
+    expected_label = mat2idx[row['material']] * 2 + cond2idx[row['condition']]
+    assert row['label'] == expected_label, f"Mismatch at row {idx}!"
+print("[✓] Mathematical class factorization c = 2*m + d verified across all 20 classes!")
+[*] Training samples: 9908
+[*] Test samples:     3325
+[*] Class definitions:
+
+label	class_name	material	condition
+0	0	glass_defect	glass	defect
+1	1	glass_no_defect	glass	no_defect
+2	2	rubber_defect	rubber	defect
+3	3	rubber_no_defect	rubber	no_defect
+4	4	hard_plastic_defect	hard_plastic	defect
+5	5	hard_plastic_no_defect	hard_plastic	no_defect
+6	6	wood_coated_defect	wood_coated	defect
+7	7	wood_coated_no_defect	wood_coated	no_defect
+8	8	wood_uncoated_defect	wood_uncoated	defect
+9	9	wood_uncoated_no_defect	wood_uncoated	no_defect
+10	10	cable_defect	cable	defect
+11	11	cable_no_defect	cable	no_defect
+12	12	cardboard_defect	cardboard	defect
+13	13	cardboard_no_defect	cardboard	no_defect
+14	14	metal_coated_defect	metal_coated	defect
+15	15	metal_coated_no_defect	metal_coated	no_defect
+16	16	metal_uncoated_defect	metal_uncoated	defect
+17	17	metal_uncoated_no_defect	metal_uncoated	no_defect
+18	18	textile_defect	textile	defect
+19	19	textile_no_defect	textile	no_defect
+[✓] Mathematical class factorization c = 2*m + d verified across all 20 classes!
+Class Balance & Distribution Visualization
+Let's plot the distribution of classes, materials, and conditions to understand representation across the dataset.
+
+fig, axes = plt.subplots(1, 3, figsize=(20, 5))
+
+# 1. 20-Class distribution
+sns.countplot(data=train_df, x='label', ax=axes[0], palette='viridis')
+axes[0].set_title('20-Class Distribution in Training Set')
+axes[0].set_xlabel('Class Label (0-19)')
+axes[0].set_ylabel('Count')
+
+# 2. Material distribution
+merged_df = train_df.merge(classes_df, on='label')
+sns.countplot(data=merged_df, y='material', ax=axes[1], palette='tab10', order=materials)
+axes[1].set_title('Material Distribution (10 Categories)')
+axes[1].set_xlabel('Count')
+
+# 3. Condition distribution
+sns.countplot(data=merged_df, x='condition', ax=axes[2], palette=['#e74c3c', '#2ecc71'])
+axes[2].set_title('Defect vs No-Defect Balance')
+axes[2].set_xlabel('Condition')
+axes[2].set_ylabel('Count')
+
+plt.tight_layout()
+plt.show()
+/tmp/ipykernel_23/1666379504.py:4: FutureWarning: 
+
+Passing `palette` without assigning `hue` is deprecated and will be removed in v0.14.0. Assign the `x` variable to `hue` and set `legend=False` for the same effect.
+
+  sns.countplot(data=train_df, x='label', ax=axes[0], palette='viridis')
+/tmp/ipykernel_23/1666379504.py:11: FutureWarning: 
+
+Passing `palette` without assigning `hue` is deprecated and will be removed in v0.14.0. Assign the `y` variable to `hue` and set `legend=False` for the same effect.
+
+  sns.countplot(data=merged_df, y='material', ax=axes[1], palette='tab10', order=materials)
+/tmp/ipykernel_23/1666379504.py:16: FutureWarning: 
+
+Passing `palette` without assigning `hue` is deprecated and will be removed in v0.14.0. Assign the `x` variable to `hue` and set `legend=False` for the same effect.
+
+  sns.countplot(data=merged_df, x='condition', ax=axes[2], palette=['#e74c3c', '#2ecc71'])
+
+Sample Image Gallery
+Visualizing sample surfaces across different materials and defect conditions.
+
+fig, axes = plt.subplots(2, 5, figsize=(18, 7))
+if 'merged_df' not in locals():
+    merged_df = train_df.merge(classes_df, on='label')
+sample_rows = merged_df.groupby('material').first().reset_index()
+
+for idx, row in sample_rows.iterrows():
+    ax = axes[idx // 5, idx % 5]
+    img_path = DATA_DIR / 'train' / f"{row['id']}.jpg"
+    img = Image.open(img_path)
+    ax.imshow(img)
+    ax.set_title(f"{row['material']}\n({row['condition']})", fontsize=10)
+    ax.axis('off')
+
+plt.suptitle("Sample Surface Images Across Materials", fontsize=14, y=1.02)
+plt.tight_layout()
+plt.show()
+
+4. Dataset & Augmentation Pipeline
+Because models are trained from scratch without pretrained weights, data augmentation is the single most critical factor preventing overfitting. We implement:
+
+8-Fold Dihedral Symmetry: Random Horizontal Flip, Random Vertical Flip, and Discrete 90° Rotations (fast transpose). Surfaces are orientation-invariant.
+Photometric Color & Sharpness Jitter: Variations in brightness, contrast, color, and sharpness to mimic varied smartphone lighting and focus.
+Gentle Cutout (Random Erasing): Small patches (10-24px) regularize background texture without occluding entire localized defect spots.
+Dataset-Specific Normalization: Channel normalization computed directly on the competition dataset.
+class MaterialDefectDataset(Dataset):
+    def __init__(self, df, img_dir, mean, std, is_train=True):
+        self.df = df.reset_index(drop=True)
+        self.img_dir = Path(img_dir)
+        self.is_train = is_train
+        self.mean = torch.tensor(mean, dtype=torch.float32).view(3, 1, 1)
+        self.std = torch.tensor(std, dtype=torch.float32).view(3, 1, 1)
+
+    def __len__(self):
+        return len(self.df)
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        img_id = str(row['id'])
+        img_path = self.img_dir / f"{img_id}.jpg"
+        img = Image.open(img_path).convert('RGB')
+
+        if self.is_train:
+            # 1. 8-Fold Dihedral Symmetry
+            if random.random() < 0.5:
+                img = img.transpose(Image.FLIP_LEFT_RIGHT)
+            if random.random() < 0.5:
+                img = img.transpose(Image.FLIP_TOP_BOTTOM)
+            
+            # Fast exact 90-degree discrete rotations
+            rot_choice = random.choice([0, 1, 2, 3])
+            if rot_choice == 1:
+                img = img.transpose(Image.ROTATE_90)
+            elif rot_choice == 2:
+                img = img.transpose(Image.ROTATE_180)
+            elif rot_choice == 3:
+                img = img.transpose(Image.ROTATE_270)
+
+            # 2. Photometric Jitter
+            if random.random() < 0.5:
+                factor = random.uniform(0.85, 1.15)
+                img = ImageEnhance.Brightness(img).enhance(factor)
+            if random.random() < 0.5:
+                factor = random.uniform(0.85, 1.15)
+                img = ImageEnhance.Contrast(img).enhance(factor)
+            if random.random() < 0.5:
+                factor = random.uniform(0.85, 1.15)
+                img = ImageEnhance.Color(img).enhance(factor)
+            if random.random() < 0.3:
+                factor = random.uniform(0.90, 1.20)
+                img = ImageEnhance.Sharpness(img).enhance(factor)
+
+        # Convert to Normalized Tensor (3, H, W)
+        arr = np.array(img, dtype=np.float32) / 255.0
+        tensor = torch.from_numpy(arr).permute(2, 0, 1)
+        tensor = (tensor - self.mean) / self.std
+
+        # 3. Gentle Cutout (size 10-24px, preserving defect signals)
+        if self.is_train and random.random() < 0.30:
+            _, h, w = tensor.shape
+            eh = random.randint(10, 24)
+            ew = random.randint(10, 24)
+            y1 = random.randint(0, h - eh)
+            x1 = random.randint(0, w - ew)
+            tensor[:, y1:y1 + eh, x1:x1 + ew] = 0.0
+
+        if 'label' in row:
+            label = int(row['label'])
+            mat = label // 2       # Material index (0..9)
+            cond = label % 2      # Condition index (0=defect, 1=no_defect)
+            return tensor, label, mat, cond
+        return tensor, img_id
+
+print("[✓] MaterialDefectDataset class defined successfully.")
+[✓] MaterialDefectDataset class defined successfully.
+5. Model Architecture: MultiScaleSEResNet
+Fully Defined From Scratch in Pure PyTorch (No Pretrained Weights)
+class SEBlock(nn.Module):
+    """Squeeze-and-Excitation channel attention block."""
+    def __init__(self, channels, reduction=16):
+        super().__init__()
+        self.fc = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(channels, max(channels // reduction, 8)),
+            nn.ReLU(inplace=True),
+            nn.Linear(max(channels // reduction, 8), channels),
+            nn.Sigmoid()
+        )
+
+    def forward(self, x):
+        b, c, _, _ = x.shape
+        w = self.fc(x).view(b, c, 1, 1)
+        return x * w
+
+class BasicBlock(nn.Module):
+    expansion = 1
+    def __init__(self, in_planes, planes, stride=1, downsample=None):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_planes, planes, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(planes)
+        self.conv2 = nn.Conv2d(planes, planes, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(planes)
+        self.se = SEBlock(planes)
+        self.relu = nn.ReLU(inplace=True)
+        self.downsample = downsample
+
+    def forward(self, x):
+        residual = x
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        out = self.se(out)
+        if self.downsample is not None:
+            residual = self.downsample(x)
+        out += residual
+        return self.relu(out)
+
+class CatAvgMaxPool(nn.Module):
+    """Concatenated Global Average and Max Pooling for dual texture & peak anomaly sensing."""
+    def forward(self, x):
+        avg_p = F.adaptive_avg_pool2d(x, (1, 1)).flatten(1)
+        max_p = F.adaptive_max_pool2d(x, (1, 1)).flatten(1)
+        return torch.cat([avg_p, max_p], dim=1)
+
+class MultiScaleSEResNet(nn.Module):
+    def __init__(self, depth=34, num_classes=20, num_materials=10, num_conditions=2, dropout=0.3):
+        super().__init__()
+        layers = [3, 4, 6, 3] if depth == 34 else [2, 2, 2, 2]
+        self.in_planes = 64
+
+        # 3-conv stem for fine spatial preservation
+        self.stem = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 32, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 64, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True)
+        )
+        self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+
+        # 4 Residual Stages with SE-Attention
+        self.layer1 = self._make_layer(BasicBlock, 64, layers[0], stride=1)
+        self.layer2 = self._make_layer(BasicBlock, 128, layers[1], stride=2)
+        self.layer3 = self._make_layer(BasicBlock, 256, layers[2], stride=2)
+        self.layer4 = self._make_layer(BasicBlock, 512, layers[3], stride=2)
+
+        # Multi-scale Dual Pooling
+        self.pool3 = CatAvgMaxPool()  # 256 * 2 = 512 features
+        self.pool4 = CatAvgMaxPool()  # 512 * 2 = 1024 features
+        f_dim = 512 + 1024            # 1536 combined features
+
+        # Specialized Task Heads
+        self.head_mat = nn.Sequential(
+            nn.Linear(f_dim, 256),
+            nn.BatchNorm1d(256),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, num_materials)
+        )
+        self.head_cond = nn.Sequential(
+            nn.Linear(f_dim, 256),
+            nn.BatchNorm1d(256),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, num_conditions)
+        )
+        self.head_joint = nn.Sequential(
+            nn.Linear(f_dim, 512),
+            nn.BatchNorm1d(512),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(512, num_classes)
+        )
+
+        # Explicit scratch weight initialization
+        self._init_weights()
+
+    def _make_layer(self, block, planes, blocks, stride=1):
+        downsample = None
+        if stride != 1 or self.in_planes != planes * block.expansion:
+            downsample = nn.Sequential(
+                nn.Conv2d(self.in_planes, planes * block.expansion, kernel_size=1, stride=stride, bias=False),
+                nn.BatchNorm2d(planes * block.expansion)
+            )
+        layers = []
+        layers.append(block(self.in_planes, planes, stride, downsample))
+        self.in_planes = planes * block.expansion
+        for _ in range(1, blocks):
+            layers.append(block(self.in_planes, planes))
+        return nn.Sequential(*layers)
+
+    def _init_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+            elif isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d)):
+                nn.init.constant_(m.weight, 1.0)
+                nn.init.constant_(m.bias, 0.0)
+            elif isinstance(m, nn.Linear):
+                nn.init.trunc_normal_(m.weight, std=0.02)
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0.0)
+        # Zero-gamma initialization on last BN of residual blocks
+        for m in self.modules():
+            if isinstance(m, BasicBlock):
+                nn.init.constant_(m.bn2.weight, 0.0)
+
+    def forward(self, x):
+        x = self.stem(x)
+        x = self.maxpool(x)
+        x = self.layer1(x)
+        x = self.layer2(x)
+        l3 = self.layer3(x)
+        l4 = self.layer4(l3)
+
+        p3 = self.pool3(l3)
+        p4 = self.pool4(l4)
+        feat = torch.cat([p3, p4], dim=1)
+
+        out_mat = self.head_mat(feat)
+        out_cond = self.head_cond(feat)
+        out_joint = self.head_joint(feat)
+        return out_joint, out_mat, out_cond
+
+# Instantiate and verify parameter budget
+sample_model = MultiScaleSEResNet(depth=34, dropout=0.3)
+total_params = sum(p.numel() for p in sample_model.parameters() if p.requires_grad)
+print(f"[✓] MultiScaleSEResNet instantiated. Total trainable parameters: {total_params:,}")
+[✓] MultiScaleSEResNet instantiated. Total trainable parameters: 23,055,928
+6. Dynamic Factorized Probability Blending & Training Functions
+Dynamic Probability Blending
+def fuse_probabilities(p_joint, p_mat, p_cond, alpha=0.3):
+    device = p_joint.device
+    m_idx = torch.tensor([c // 2 for c in range(20)], device=device)
+    d_idx = torch.tensor([c % 2 for c in range(20)], device=device)
+
+    p_mat_exp = p_mat[:, m_idx]
+    p_cond_exp = p_cond[:, d_idx]
+    p_fact = p_mat_exp * p_cond_exp
+
+    log_score = (1.0 - alpha) * torch.log(p_joint + 1e-8) + alpha * torch.log(p_fact + 1e-8)
+    return log_score
+
+def find_best_alpha(p_joint_all, p_mat_all, p_cond_all, targets_all):
+    """Grid searches for the optimal alpha that maximizes validation Macro-F1."""
+    best_alpha = 0.0
+    best_f1 = -1.0
+    for a in np.linspace(0.0, 0.6, 7):
+        scores = fuse_probabilities(p_joint_all, p_mat_all, p_cond_all, alpha=a)
+        preds = torch.argmax(scores, dim=-1).cpu().numpy()
+        f1 = f1_score(targets_all, preds, average='macro')
+        if f1 > best_f1:
+            best_f1 = f1
+            best_alpha = a
+    return best_alpha, best_f1
+
+def train_one_epoch(model, loader, optimizer, scaler, device, cfg):
+    model.train()
+    total_loss = 0.0
+    total_samples = 0
+
+    for x, y_joint, y_mat, y_cond in loader:
+        x = x.to(device, non_blocking=True)
+        y_joint = y_joint.to(device, non_blocking=True)
+        y_mat = y_mat.to(device, non_blocking=True)
+        y_cond = y_cond.to(device, non_blocking=True)
+
+        optimizer.zero_grad()
+
+        if cfg.use_amp and device.type == 'cuda':
+            with torch.amp.autocast('cuda'):
+                out_joint, out_mat, out_cond = model(x)
+                loss_j = F.cross_entropy(out_joint, y_joint, label_smoothing=cfg.label_smoothing)
+                loss_m = F.cross_entropy(out_mat, y_mat)
+                loss_c = F.cross_entropy(out_cond, y_cond)
+                loss = cfg.weight_joint * loss_j + cfg.weight_mat * loss_m + cfg.weight_cond * loss_c
+
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            out_joint, out_mat, out_cond = model(x)
+            loss_j = F.cross_entropy(out_joint, y_joint, label_smoothing=cfg.label_smoothing)
+            loss_m = F.cross_entropy(out_mat, y_mat)
+            loss_c = F.cross_entropy(out_cond, y_cond)
+            loss = cfg.weight_joint * loss_j + cfg.weight_mat * loss_m + cfg.weight_cond * loss_c
+
+            loss.backward()
+            optimizer.step()
+
+        batch_size = x.size(0)
+        total_loss += loss.item() * batch_size
+        total_samples += batch_size
+
+    return total_loss / total_samples
+
+@torch.no_grad()
+def evaluate(model, loader, device, cfg):
+    model.eval()
+    all_p_joint = []
+    all_p_mat = []
+    all_p_cond = []
+    all_targets = []
+    total_val_loss = 0.0
+    total_samples = 0
+
+    for x, y_joint, y_mat, y_cond in loader:
+        x = x.to(device, non_blocking=True)
+        y_joint = y_joint.to(device, non_blocking=True)
+        y_mat = y_mat.to(device, non_blocking=True)
+        y_cond = y_cond.to(device, non_blocking=True)
+
+        out_joint, out_mat, out_cond = model(x)
+        loss_j = F.cross_entropy(out_joint, y_joint)
+        loss_m = F.cross_entropy(out_mat, y_mat)
+        loss_c = F.cross_entropy(out_cond, y_cond)
+        loss = cfg.weight_joint * loss_j + cfg.weight_mat * loss_m + cfg.weight_cond * loss_c
+
+        total_val_loss += loss.item() * x.size(0)
+        total_samples += x.size(0)
+
+        all_p_joint.append(F.softmax(out_joint, dim=-1))
+        all_p_mat.append(F.softmax(out_mat, dim=-1))
+        all_p_cond.append(F.softmax(out_cond, dim=-1))
+        all_targets.extend(y_joint.cpu().numpy())
+
+    p_joint_all = torch.cat(all_p_joint, dim=0)
+    p_mat_all = torch.cat(all_p_mat, dim=0)
+    p_cond_all = torch.cat(all_p_cond, dim=0)
+    targets_all = np.array(all_targets)
+
+    # Direct joint prediction
+    preds_joint = torch.argmax(p_joint_all, dim=-1).cpu().numpy()
+    f1_joint = f1_score(targets_all, preds_joint, average='macro')
+
+    # Optimal factorized probability blending
+    best_alpha, f1_fused = find_best_alpha(p_joint_all, p_mat_all, p_cond_all, targets_all)
+    fused_scores = fuse_probabilities(p_joint_all, p_mat_all, p_cond_all, alpha=best_alpha)
+    preds_fused = torch.argmax(fused_scores, dim=-1).cpu().numpy()
+
+    avg_loss = total_val_loss / total_samples
+    return avg_loss, f1_fused, f1_joint, best_alpha, preds_fused, targets_all
+
+@torch.no_grad()
+def predict_test_fold(model, test_loader, device, cfg, alpha=0.3):
+    model.eval()
+    fold_probs = []
+
+    for x, _ in test_loader:
+        x = x.to(device, non_blocking=True)
+
+        if cfg.use_tta:
+            # 4 Orthogonal TTA views: original, horizontal flip, vertical flip, rot90
+            views = [
+                x,
+                torch.flip(x, dims=[-1]),
+                torch.flip(x, dims=[-2]),
+                torch.rot90(x, 1, [-2, -1])
+            ]
+        else:
+            views = [x]
+
+        batch_fused_scores = []
+        for vx in views:
+            out_joint, out_mat, out_cond = model(vx)
+            p_joint = F.softmax(out_joint, dim=-1)
+            p_mat = F.softmax(out_mat, dim=-1)
+            p_cond = F.softmax(out_cond, dim=-1)
+
+            fused_score = fuse_probabilities(p_joint, p_mat, p_cond, alpha=alpha)
+            batch_fused_scores.append(F.softmax(fused_score, dim=-1))
+
+        avg_batch_prob = torch.stack(batch_fused_scores, dim=0).mean(dim=0)
+        fold_probs.append(avg_batch_prob.cpu().numpy())
+
+    return np.concatenate(fold_probs, axis=0)
+7. Stratified 5-Fold Cross Validation Loop
+# Setup Stratified Folds
+skf = StratifiedKFold(n_splits=CFG.n_folds, shuffle=True, random_state=CFG.seed)
+train_df['fold'] = -1
+for fold, (_, val_idx) in enumerate(skf.split(train_df, train_df['label'])):
+    train_df.loc[val_idx, 'fold'] = fold
+
+test_dataset = MaterialDefectDataset(
+    test_df,
+    img_dir=DATA_DIR / 'test',
+    mean=CFG.mean,
+    std=CFG.std,
+    is_train=False
+)
+test_loader = DataLoader(
+    test_dataset,
+    batch_size=CFG.batch_size,
+    shuffle=False,
+    num_workers=CFG.num_workers,
+    pin_memory=(device.type == 'cuda')
+)
+
+oof_predictions = np.zeros(len(train_df), dtype=int)
+test_accum_probs = np.zeros((len(test_df), CFG.num_classes), dtype=np.float32)
+
+fold_histories = {}
+fold_best_f1s = []
+fold_best_alphas = []
+
+for fold in CFG.folds_to_train:
+    print(f"\n{'='*32} FOLD {fold+1} / {CFG.n_folds} {'='*32}")
+    fold_train_df = train_df[train_df['fold'] != fold].reset_index(drop=True)
+    fold_val_df = train_df[train_df['fold'] == fold].reset_index(drop=True)
+
+    train_ds = MaterialDefectDataset(
+        fold_train_df,
+        img_dir=DATA_DIR / 'train',
+        mean=CFG.mean,
+        std=CFG.std,
+        is_train=True
+    )
+    val_ds = MaterialDefectDataset(
+        fold_val_df,
+        img_dir=DATA_DIR / 'train',
+        mean=CFG.mean,
+        std=CFG.std,
+        is_train=False
+    )
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=CFG.batch_size,
+        shuffle=True,
+        num_workers=CFG.num_workers,
+        pin_memory=(device.type == 'cuda'),
+        drop_last=True
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=CFG.batch_size,
+        shuffle=False,
+        num_workers=CFG.num_workers,
+        pin_memory=(device.type == 'cuda')
+    )
+
+    depth = 34 if CFG.arch == "se_resnet34" else 18
+    model = MultiScaleSEResNet(
+        depth=depth,
+        num_classes=CFG.num_classes,
+        num_materials=CFG.num_materials,
+        num_conditions=CFG.num_conditions,
+        dropout=CFG.dropout_rate
+    ).to(device)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=CFG.lr,
+        weight_decay=CFG.weight_decay
+    )
+
+    def lr_lambda(epoch):
+        if epoch < CFG.warmup_epochs:
+            return float(epoch + 1) / float(max(1, CFG.warmup_epochs))
+        progress = float(epoch - CFG.warmup_epochs) / float(max(1, CFG.epochs - CFG.warmup_epochs))
+        return max(CFG.min_lr / CFG.lr, 0.5 * (1.0 + np.cos(np.pi * progress)))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    scaler = torch.amp.GradScaler('cuda', enabled=(CFG.use_amp and device.type == 'cuda'))
+
+    best_f1 = -1.0
+    best_preds = None
+    best_alpha = 0.3
+    best_ckpt_path = f"best_model_fold_{fold}.pth"
+
+    history = {'train_loss': [], 'val_loss': [], 'val_f1_fused': [], 'val_f1_joint': []}
+
+    for epoch in range(CFG.epochs):
+        t0 = time.time()
+        train_loss = train_one_epoch(model, train_loader, optimizer, scaler, device, CFG)
+        val_loss, val_f1_fused, val_f1_joint, opt_alpha, preds, targets = evaluate(model, val_loader, device, CFG)
+        scheduler.step()
+        cur_lr = optimizer.param_groups[0]['lr']
+        elapsed = time.time() - t0
+
+        history['train_loss'].append(train_loss)
+        history['val_loss'].append(val_loss)
+        history['val_f1_fused'].append(val_f1_fused)
+        history['val_f1_joint'].append(val_f1_joint)
+
+        is_best = val_f1_fused > best_f1
+        if is_best:
+            best_f1 = val_f1_fused
+            best_preds = preds
+            best_alpha = opt_alpha
+            torch.save(model.state_dict(), best_ckpt_path)
+
+        print(f"Epoch {epoch+1:02d}/{CFG.epochs:02d} | Train: {train_loss:.4f} | "
+              f"Val: {val_loss:.4f} | F1 (Fused): {val_f1_fused:.4f} | "
+              f"F1 (Joint): {val_f1_joint:.4f} | Alpha: {opt_alpha:.2f} | LR: {cur_lr:.2e} | Time: {elapsed:.1f}s {'🌟 BEST' if is_best else ''}")
+
+    print(f"[*] Fold {fold+1} Finished. Best Val Macro-F1: {best_f1:.4f} (Optimal Alpha: {best_alpha:.2f})")
+    fold_best_f1s.append(best_f1)
+    fold_best_alphas.append(best_alpha)
+    fold_histories[fold] = history
+
+    val_indices = train_df[train_df['fold'] == fold].index
+    oof_predictions[val_indices] = best_preds if best_preds is not None else preds
+
+    # Load best weights for Test TTA prediction
+    if os.path.exists(best_ckpt_path):
+        model.load_state_dict(torch.load(best_ckpt_path, map_location=device))
+    fold_test_prob = predict_test_fold(model, test_loader, device, CFG, alpha=best_alpha)
+    test_accum_probs += fold_test_prob / len(CFG.folds_to_train)
+
+    del model, optimizer, scheduler, train_loader, val_loader
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    gc.collect()
+================================ FOLD 1 / 5 ================================
+Epoch 01/45 | Train: 4.4957 | Val: 4.2398 | F1 (Fused): 0.1856 | F1 (Joint): 0.1534 | Alpha: 0.50 | LR: 4.00e-04 | Time: 45.9s 🌟 BEST
+Epoch 02/45 | Train: 4.2156 | Val: 4.0502 | F1 (Fused): 0.2056 | F1 (Joint): 0.1770 | Alpha: 0.60 | LR: 6.00e-04 | Time: 27.0s 🌟 BEST
+Epoch 03/45 | Train: 4.0662 | Val: 3.9352 | F1 (Fused): 0.2193 | F1 (Joint): 0.2143 | Alpha: 0.60 | LR: 8.00e-04 | Time: 27.3s 🌟 BEST
+Epoch 04/45 | Train: 3.9325 | Val: 3.8326 | F1 (Fused): 0.2477 | F1 (Joint): 0.2374 | Alpha: 0.50 | LR: 1.00e-03 | Time: 26.9s 🌟 BEST
+Epoch 05/45 | Train: 3.8174 | Val: 3.7848 | F1 (Fused): 0.2582 | F1 (Joint): 0.2579 | Alpha: 0.20 | LR: 1.00e-03 | Time: 27.1s 🌟 BEST
+Epoch 06/45 | Train: 3.6919 | Val: 3.6564 | F1 (Fused): 0.2843 | F1 (Joint): 0.2739 | Alpha: 0.60 | LR: 9.98e-04 | Time: 27.2s 🌟 BEST
+Epoch 07/45 | Train: 3.5314 | Val: 3.6347 | F1 (Fused): 0.2811 | F1 (Joint): 0.2721 | Alpha: 0.30 | LR: 9.94e-04 | Time: 27.0s 
+Epoch 08/45 | Train: 3.4372 | Val: 3.4749 | F1 (Fused): 0.3136 | F1 (Joint): 0.3108 | Alpha: 0.40 | LR: 9.86e-04 | Time: 27.2s 🌟 BEST
+Epoch 09/45 | Train: 3.3230 | Val: 3.3874 | F1 (Fused): 0.3248 | F1 (Joint): 0.3100 | Alpha: 0.60 | LR: 9.76e-04 | Time: 27.0s 🌟 BEST
+Epoch 10/45 | Train: 3.2083 | Val: 3.3475 | F1 (Fused): 0.3376 | F1 (Joint): 0.3225 | Alpha: 0.50 | LR: 9.62e-04 | Time: 27.0s 🌟 BEST
+Epoch 11/45 | Train: 3.0912 | Val: 3.4949 | F1 (Fused): 0.3108 | F1 (Joint): 0.3108 | Alpha: 0.00 | LR: 9.46e-04 | Time: 27.2s 
+Epoch 12/45 | Train: 3.0049 | Val: 3.2574 | F1 (Fused): 0.3669 | F1 (Joint): 0.3595 | Alpha: 0.60 | LR: 9.26e-04 | Time: 27.2s 🌟 BEST
+Epoch 13/45 | Train: 2.8949 | Val: 3.2560 | F1 (Fused): 0.3616 | F1 (Joint): 0.3604 | Alpha: 0.60 | LR: 9.05e-04 | Time: 27.2s 
+Epoch 14/45 | Train: 2.8022 | Val: 3.1555 | F1 (Fused): 0.3841 | F1 (Joint): 0.3770 | Alpha: 0.20 | LR: 8.80e-04 | Time: 27.2s 🌟 BEST
+Epoch 15/45 | Train: 2.7053 | Val: 3.2932 | F1 (Fused): 0.3781 | F1 (Joint): 0.3691 | Alpha: 0.40 | LR: 8.54e-04 | Time: 27.2s 
+Epoch 16/45 | Train: 2.5782 | Val: 3.1842 | F1 (Fused): 0.4034 | F1 (Joint): 0.4032 | Alpha: 0.50 | LR: 8.25e-04 | Time: 27.2s 🌟 BEST
+Epoch 17/45 | Train: 2.4913 | Val: 3.4380 | F1 (Fused): 0.3503 | F1 (Joint): 0.3445 | Alpha: 0.40 | LR: 7.94e-04 | Time: 27.2s 
+Epoch 18/45 | Train: 2.3904 | Val: 3.2105 | F1 (Fused): 0.3934 | F1 (Joint): 0.3854 | Alpha: 0.60 | LR: 7.61e-04 | Time: 27.2s 
+Epoch 19/45 | Train: 2.2698 | Val: 3.1305 | F1 (Fused): 0.4169 | F1 (Joint): 0.4019 | Alpha: 0.60 | LR: 7.27e-04 | Time: 27.1s 🌟 BEST
+Epoch 20/45 | Train: 2.1547 | Val: 3.2012 | F1 (Fused): 0.3914 | F1 (Joint): 0.3788 | Alpha: 0.60 | LR: 6.91e-04 | Time: 27.0s 
+Epoch 21/45 | Train: 2.0465 | Val: 3.2380 | F1 (Fused): 0.4087 | F1 (Joint): 0.3856 | Alpha: 0.60 | LR: 6.55e-04 | Time: 27.2s 
+Epoch 22/45 | Train: 1.9668 | Val: 3.1249 | F1 (Fused): 0.4287 | F1 (Joint): 0.4202 | Alpha: 0.20 | LR: 6.17e-04 | Time: 27.0s 🌟 BEST
+Epoch 23/45 | Train: 1.8369 | Val: 3.3423 | F1 (Fused): 0.4121 | F1 (Joint): 0.3976 | Alpha: 0.60 | LR: 5.78e-04 | Time: 27.4s 
+Epoch 24/45 | Train: 1.7451 | Val: 3.1623 | F1 (Fused): 0.4240 | F1 (Joint): 0.4226 | Alpha: 0.10 | LR: 5.39e-04 | Time: 27.2s 
+Epoch 25/45 | Train: 1.6217 | Val: 3.2272 | F1 (Fused): 0.4166 | F1 (Joint): 0.4117 | Alpha: 0.40 | LR: 5.00e-04 | Time: 27.1s 
+Epoch 26/45 | Train: 1.5278 | Val: 3.3808 | F1 (Fused): 0.4173 | F1 (Joint): 0.4112 | Alpha: 0.50 | LR: 4.61e-04 | Time: 27.0s 
+Epoch 27/45 | Train: 1.4329 | Val: 3.2944 | F1 (Fused): 0.4298 | F1 (Joint): 0.4239 | Alpha: 0.20 | LR: 4.22e-04 | Time: 27.3s 🌟 BEST
+Epoch 28/45 | Train: 1.3491 | Val: 3.2089 | F1 (Fused): 0.4412 | F1 (Joint): 0.4268 | Alpha: 0.50 | LR: 3.83e-04 | Time: 27.1s 🌟 BEST
+Epoch 29/45 | Train: 1.2634 | Val: 3.2936 | F1 (Fused): 0.4340 | F1 (Joint): 0.4206 | Alpha: 0.50 | LR: 3.45e-04 | Time: 27.1s 
+Epoch 30/45 | Train: 1.1919 | Val: 3.4002 | F1 (Fused): 0.4392 | F1 (Joint): 0.4317 | Alpha: 0.10 | LR: 3.09e-04 | Time: 27.2s 
+Epoch 31/45 | Train: 1.1251 | Val: 3.4205 | F1 (Fused): 0.4334 | F1 (Joint): 0.4221 | Alpha: 0.40 | LR: 2.73e-04 | Time: 27.1s 
+Epoch 32/45 | Train: 1.0675 | Val: 3.4434 | F1 (Fused): 0.4449 | F1 (Joint): 0.4365 | Alpha: 0.40 | LR: 2.39e-04 | Time: 27.1s 🌟 BEST
+Epoch 33/45 | Train: 1.0185 | Val: 3.4456 | F1 (Fused): 0.4444 | F1 (Joint): 0.4335 | Alpha: 0.50 | LR: 2.06e-04 | Time: 27.1s 
+Epoch 34/45 | Train: 0.9536 | Val: 3.4467 | F1 (Fused): 0.4438 | F1 (Joint): 0.4438 | Alpha: 0.20 | LR: 1.75e-04 | Time: 27.3s 
+Epoch 35/45 | Train: 0.9114 | Val: 3.4876 | F1 (Fused): 0.4405 | F1 (Joint): 0.4338 | Alpha: 0.20 | LR: 1.46e-04 | Time: 27.1s 
+Epoch 36/45 | Train: 0.8899 | Val: 3.5251 | F1 (Fused): 0.4552 | F1 (Joint): 0.4359 | Alpha: 0.40 | LR: 1.20e-04 | Time: 27.1s 🌟 BEST
+Epoch 37/45 | Train: 0.8558 | Val: 3.5383 | F1 (Fused): 0.4451 | F1 (Joint): 0.4406 | Alpha: 0.10 | LR: 9.55e-05 | Time: 27.3s 
+Epoch 38/45 | Train: 0.8403 | Val: 3.6029 | F1 (Fused): 0.4430 | F1 (Joint): 0.4402 | Alpha: 0.50 | LR: 7.37e-05 | Time: 27.0s 
+Epoch 39/45 | Train: 0.8107 | Val: 3.5334 | F1 (Fused): 0.4483 | F1 (Joint): 0.4414 | Alpha: 0.30 | LR: 5.45e-05 | Time: 27.1s 
+Epoch 40/45 | Train: 0.8060 | Val: 3.5514 | F1 (Fused): 0.4488 | F1 (Joint): 0.4397 | Alpha: 0.50 | LR: 3.81e-05 | Time: 27.0s 
+Epoch 41/45 | Train: 0.7825 | Val: 3.5541 | F1 (Fused): 0.4466 | F1 (Joint): 0.4373 | Alpha: 0.20 | LR: 2.45e-05 | Time: 27.1s 
+Epoch 42/45 | Train: 0.7669 | Val: 3.5523 | F1 (Fused): 0.4527 | F1 (Joint): 0.4461 | Alpha: 0.50 | LR: 1.38e-05 | Time: 27.1s 
+Epoch 43/45 | Train: 0.7571 | Val: 3.5426 | F1 (Fused): 0.4512 | F1 (Joint): 0.4466 | Alpha: 0.40 | LR: 6.16e-06 | Time: 27.2s 
+Epoch 44/45 | Train: 0.7542 | Val: 3.5721 | F1 (Fused): 0.4497 | F1 (Joint): 0.4389 | Alpha: 0.50 | LR: 1.54e-06 | Time: 27.1s 
+Epoch 45/45 | Train: 0.7579 | Val: 3.5545 | F1 (Fused): 0.4534 | F1 (Joint): 0.4442 | Alpha: 0.50 | LR: 1.00e-06 | Time: 27.1s 
+[*] Fold 1 Finished. Best Val Macro-F1: 0.4552 (Optimal Alpha: 0.40)
+
+================================ FOLD 2 / 5 ================================
+Epoch 01/45 | Train: 4.5005 | Val: 4.2606 | F1 (Fused): 0.1644 | F1 (Joint): 0.1560 | Alpha: 0.60 | LR: 4.00e-04 | Time: 27.2s 🌟 BEST
+Epoch 02/45 | Train: 4.1838 | Val: 4.0378 | F1 (Fused): 0.2095 | F1 (Joint): 0.2095 | Alpha: 0.00 | LR: 6.00e-04 | Time: 27.1s 🌟 BEST
+Epoch 03/45 | Train: 4.0354 | Val: 3.9412 | F1 (Fused): 0.2251 | F1 (Joint): 0.2014 | Alpha: 0.60 | LR: 8.00e-04 | Time: 27.1s 🌟 BEST
+Epoch 04/45 | Train: 3.8952 | Val: 3.8340 | F1 (Fused): 0.2465 | F1 (Joint): 0.2369 | Alpha: 0.60 | LR: 1.00e-03 | Time: 27.2s 🌟 BEST
+Epoch 05/45 | Train: 3.7936 | Val: 3.7954 | F1 (Fused): 0.2394 | F1 (Joint): 0.2371 | Alpha: 0.20 | LR: 1.00e-03 | Time: 27.2s 
+Epoch 06/45 | Train: 3.6663 | Val: 3.7150 | F1 (Fused): 0.2597 | F1 (Joint): 0.2587 | Alpha: 0.30 | LR: 9.98e-04 | Time: 27.2s 🌟 BEST
+Epoch 07/45 | Train: 3.5248 | Val: 3.6298 | F1 (Fused): 0.3049 | F1 (Joint): 0.3011 | Alpha: 0.20 | LR: 9.94e-04 | Time: 27.4s 🌟 BEST
+Epoch 08/45 | Train: 3.4037 | Val: 3.4331 | F1 (Fused): 0.3270 | F1 (Joint): 0.3127 | Alpha: 0.60 | LR: 9.86e-04 | Time: 27.3s 🌟 BEST
+Epoch 09/45 | Train: 3.2851 | Val: 3.4813 | F1 (Fused): 0.3005 | F1 (Joint): 0.2943 | Alpha: 0.50 | LR: 9.76e-04 | Time: 27.7s 
+Epoch 10/45 | Train: 3.2032 | Val: 3.4817 | F1 (Fused): 0.3211 | F1 (Joint): 0.3116 | Alpha: 0.50 | LR: 9.62e-04 | Time: 27.5s 
+Epoch 11/45 | Train: 3.0690 | Val: 3.2935 | F1 (Fused): 0.3650 | F1 (Joint): 0.3534 | Alpha: 0.40 | LR: 9.46e-04 | Time: 27.3s 🌟 BEST
+Epoch 12/45 | Train: 2.9742 | Val: 3.2855 | F1 (Fused): 0.3522 | F1 (Joint): 0.3470 | Alpha: 0.50 | LR: 9.26e-04 | Time: 27.2s 
+Epoch 13/45 | Train: 2.8827 | Val: 3.2906 | F1 (Fused): 0.3624 | F1 (Joint): 0.3607 | Alpha: 0.10 | LR: 9.05e-04 | Time: 27.2s 
+Epoch 14/45 | Train: 2.7708 | Val: 3.3339 | F1 (Fused): 0.3722 | F1 (Joint): 0.3665 | Alpha: 0.10 | LR: 8.80e-04 | Time: 27.1s 🌟 BEST
+Epoch 15/45 | Train: 2.6675 | Val: 3.2802 | F1 (Fused): 0.3780 | F1 (Joint): 0.3464 | Alpha: 0.50 | LR: 8.54e-04 | Time: 27.3s 🌟 BEST
+Epoch 16/45 | Train: 2.5783 | Val: 3.1712 | F1 (Fused): 0.3908 | F1 (Joint): 0.3823 | Alpha: 0.40 | LR: 8.25e-04 | Time: 27.4s 🌟 BEST
+Epoch 17/45 | Train: 2.4706 | Val: 3.2462 | F1 (Fused): 0.3693 | F1 (Joint): 0.3526 | Alpha: 0.50 | LR: 7.94e-04 | Time: 27.2s 
+Epoch 18/45 | Train: 2.3549 | Val: 3.0926 | F1 (Fused): 0.4138 | F1 (Joint): 0.3959 | Alpha: 0.60 | LR: 7.61e-04 | Time: 27.3s 🌟 BEST
+Epoch 19/45 | Train: 2.2538 | Val: 3.1913 | F1 (Fused): 0.4118 | F1 (Joint): 0.4062 | Alpha: 0.30 | LR: 7.27e-04 | Time: 27.3s 
+Epoch 20/45 | Train: 2.1375 | Val: 3.1340 | F1 (Fused): 0.4250 | F1 (Joint): 0.4147 | Alpha: 0.20 | LR: 6.91e-04 | Time: 27.3s 🌟 BEST
+Epoch 21/45 | Train: 2.0539 | Val: 3.1141 | F1 (Fused): 0.4326 | F1 (Joint): 0.4063 | Alpha: 0.50 | LR: 6.55e-04 | Time: 27.1s 🌟 BEST
+Epoch 22/45 | Train: 1.9289 | Val: 3.2659 | F1 (Fused): 0.4056 | F1 (Joint): 0.3945 | Alpha: 0.50 | LR: 6.17e-04 | Time: 27.3s 
+Epoch 23/45 | Train: 1.8122 | Val: 3.2073 | F1 (Fused): 0.4184 | F1 (Joint): 0.4158 | Alpha: 0.10 | LR: 5.78e-04 | Time: 27.1s 
+Epoch 24/45 | Train: 1.7375 | Val: 3.2825 | F1 (Fused): 0.4298 | F1 (Joint): 0.4143 | Alpha: 0.40 | LR: 5.39e-04 | Time: 27.1s 
+Epoch 25/45 | Train: 1.6327 | Val: 3.1514 | F1 (Fused): 0.4317 | F1 (Joint): 0.4131 | Alpha: 0.40 | LR: 5.00e-04 | Time: 27.2s 
+Epoch 26/45 | Train: 1.5254 | Val: 3.2146 | F1 (Fused): 0.4271 | F1 (Joint): 0.4143 | Alpha: 0.60 | LR: 4.61e-04 | Time: 27.1s 
+Epoch 27/45 | Train: 1.4373 | Val: 3.4012 | F1 (Fused): 0.4304 | F1 (Joint): 0.4194 | Alpha: 0.60 | LR: 4.22e-04 | Time: 27.2s 
+Epoch 28/45 | Train: 1.3495 | Val: 3.2295 | F1 (Fused): 0.4528 | F1 (Joint): 0.4330 | Alpha: 0.40 | LR: 3.83e-04 | Time: 27.2s 🌟 BEST
+Epoch 29/45 | Train: 1.2495 | Val: 3.3706 | F1 (Fused): 0.4539 | F1 (Joint): 0.4376 | Alpha: 0.60 | LR: 3.45e-04 | Time: 27.1s 🌟 BEST
+Epoch 30/45 | Train: 1.2131 | Val: 3.2891 | F1 (Fused): 0.4604 | F1 (Joint): 0.4450 | Alpha: 0.30 | LR: 3.09e-04 | Time: 27.1s 🌟 BEST
+Epoch 31/45 | Train: 1.1194 | Val: 3.3891 | F1 (Fused): 0.4532 | F1 (Joint): 0.4447 | Alpha: 0.50 | LR: 2.73e-04 | Time: 27.2s 
+Epoch 32/45 | Train: 1.0659 | Val: 3.5171 | F1 (Fused): 0.4478 | F1 (Joint): 0.4371 | Alpha: 0.50 | LR: 2.39e-04 | Time: 27.1s 
+Epoch 33/45 | Train: 1.0046 | Val: 3.4246 | F1 (Fused): 0.4517 | F1 (Joint): 0.4456 | Alpha: 0.60 | LR: 2.06e-04 | Time: 27.2s 
+Epoch 34/45 | Train: 0.9522 | Val: 3.4990 | F1 (Fused): 0.4671 | F1 (Joint): 0.4550 | Alpha: 0.50 | LR: 1.75e-04 | Time: 27.2s 🌟 BEST
+Epoch 35/45 | Train: 0.9176 | Val: 3.5057 | F1 (Fused): 0.4580 | F1 (Joint): 0.4430 | Alpha: 0.50 | LR: 1.46e-04 | Time: 27.2s 
+Epoch 36/45 | Train: 0.8664 | Val: 3.4374 | F1 (Fused): 0.4611 | F1 (Joint): 0.4527 | Alpha: 0.60 | LR: 1.20e-04 | Time: 27.1s 
+Epoch 37/45 | Train: 0.8736 | Val: 3.5047 | F1 (Fused): 0.4660 | F1 (Joint): 0.4543 | Alpha: 0.50 | LR: 9.55e-05 | Time: 27.2s 
+Epoch 38/45 | Train: 0.8459 | Val: 3.5131 | F1 (Fused): 0.4701 | F1 (Joint): 0.4551 | Alpha: 0.50 | LR: 7.37e-05 | Time: 27.1s 🌟 BEST
+Epoch 39/45 | Train: 0.8161 | Val: 3.4999 | F1 (Fused): 0.4688 | F1 (Joint): 0.4590 | Alpha: 0.60 | LR: 5.45e-05 | Time: 27.1s 
+Epoch 40/45 | Train: 0.7800 | Val: 3.5278 | F1 (Fused): 0.4675 | F1 (Joint): 0.4562 | Alpha: 0.60 | LR: 3.81e-05 | Time: 27.2s 
+Epoch 41/45 | Train: 0.7730 | Val: 3.5396 | F1 (Fused): 0.4596 | F1 (Joint): 0.4514 | Alpha: 0.60 | LR: 2.45e-05 | Time: 27.3s 
+Epoch 42/45 | Train: 0.7794 | Val: 3.5299 | F1 (Fused): 0.4599 | F1 (Joint): 0.4527 | Alpha: 0.60 | LR: 1.38e-05 | Time: 27.3s 
+Epoch 43/45 | Train: 0.7654 | Val: 3.5525 | F1 (Fused): 0.4697 | F1 (Joint): 0.4515 | Alpha: 0.60 | LR: 6.16e-06 | Time: 27.1s 
+Epoch 44/45 | Train: 0.7670 | Val: 3.5285 | F1 (Fused): 0.4658 | F1 (Joint): 0.4507 | Alpha: 0.50 | LR: 1.54e-06 | Time: 27.1s 
+Epoch 45/45 | Train: 0.7557 | Val: 3.5331 | F1 (Fused): 0.4716 | F1 (Joint): 0.4612 | Alpha: 0.60 | LR: 1.00e-06 | Time: 27.1s 🌟 BEST
+[*] Fold 2 Finished. Best Val Macro-F1: 0.4716 (Optimal Alpha: 0.60)
+
+================================ FOLD 3 / 5 ================================
+Epoch 01/45 | Train: 4.4688 | Val: 4.2602 | F1 (Fused): 0.1594 | F1 (Joint): 0.1418 | Alpha: 0.60 | LR: 4.00e-04 | Time: 27.2s 🌟 BEST
+Epoch 02/45 | Train: 4.1860 | Val: 4.0269 | F1 (Fused): 0.2037 | F1 (Joint): 0.1969 | Alpha: 0.20 | LR: 6.00e-04 | Time: 27.1s 🌟 BEST
+Epoch 03/45 | Train: 4.0175 | Val: 3.9039 | F1 (Fused): 0.2219 | F1 (Joint): 0.2140 | Alpha: 0.60 | LR: 8.00e-04 | Time: 27.0s 🌟 BEST
+Epoch 04/45 | Train: 3.8943 | Val: 4.0303 | F1 (Fused): 0.1910 | F1 (Joint): 0.1910 | Alpha: 0.00 | LR: 1.00e-03 | Time: 27.0s 
+Epoch 05/45 | Train: 3.7835 | Val: 3.8103 | F1 (Fused): 0.2421 | F1 (Joint): 0.2396 | Alpha: 0.20 | LR: 1.00e-03 | Time: 27.1s 🌟 BEST
+Epoch 06/45 | Train: 3.6667 | Val: 3.5515 | F1 (Fused): 0.2934 | F1 (Joint): 0.2831 | Alpha: 0.60 | LR: 9.98e-04 | Time: 27.1s 🌟 BEST
+Epoch 07/45 | Train: 3.5039 | Val: 3.6513 | F1 (Fused): 0.2676 | F1 (Joint): 0.2652 | Alpha: 0.30 | LR: 9.94e-04 | Time: 27.1s 
+Epoch 08/45 | Train: 3.4115 | Val: 3.5814 | F1 (Fused): 0.2808 | F1 (Joint): 0.2635 | Alpha: 0.40 | LR: 9.86e-04 | Time: 27.1s 
+Epoch 09/45 | Train: 3.2791 | Val: 3.3480 | F1 (Fused): 0.3531 | F1 (Joint): 0.3278 | Alpha: 0.50 | LR: 9.76e-04 | Time: 27.1s 🌟 BEST
+Epoch 10/45 | Train: 3.1910 | Val: 3.4867 | F1 (Fused): 0.3210 | F1 (Joint): 0.3047 | Alpha: 0.60 | LR: 9.62e-04 | Time: 27.2s 
+Epoch 11/45 | Train: 3.0600 | Val: 3.3002 | F1 (Fused): 0.3644 | F1 (Joint): 0.3630 | Alpha: 0.50 | LR: 9.46e-04 | Time: 27.2s 🌟 BEST
+Epoch 12/45 | Train: 2.9498 | Val: 3.3858 | F1 (Fused): 0.3515 | F1 (Joint): 0.3376 | Alpha: 0.60 | LR: 9.26e-04 | Time: 27.1s 
+Epoch 13/45 | Train: 2.8463 | Val: 3.3433 | F1 (Fused): 0.3477 | F1 (Joint): 0.3079 | Alpha: 0.50 | LR: 9.05e-04 | Time: 27.1s 
+Epoch 14/45 | Train: 2.7435 | Val: 3.3136 | F1 (Fused): 0.3524 | F1 (Joint): 0.3301 | Alpha: 0.60 | LR: 8.80e-04 | Time: 27.2s 
+Epoch 15/45 | Train: 2.6522 | Val: 3.2526 | F1 (Fused): 0.3718 | F1 (Joint): 0.3718 | Alpha: 0.00 | LR: 8.54e-04 | Time: 27.1s 🌟 BEST
+Epoch 16/45 | Train: 2.5259 | Val: 3.1618 | F1 (Fused): 0.3852 | F1 (Joint): 0.3678 | Alpha: 0.50 | LR: 8.25e-04 | Time: 27.2s 🌟 BEST
+Epoch 17/45 | Train: 2.4303 | Val: 3.0789 | F1 (Fused): 0.4101 | F1 (Joint): 0.3866 | Alpha: 0.60 | LR: 7.94e-04 | Time: 27.0s 🌟 BEST
+Epoch 18/45 | Train: 2.3244 | Val: 3.0665 | F1 (Fused): 0.3981 | F1 (Joint): 0.3849 | Alpha: 0.50 | LR: 7.61e-04 | Time: 27.1s 
+Epoch 19/45 | Train: 2.2140 | Val: 3.1448 | F1 (Fused): 0.4065 | F1 (Joint): 0.3879 | Alpha: 0.60 | LR: 7.27e-04 | Time: 27.1s 
+Epoch 20/45 | Train: 2.1007 | Val: 3.2958 | F1 (Fused): 0.3901 | F1 (Joint): 0.3901 | Alpha: 0.00 | LR: 6.91e-04 | Time: 27.3s 
+Epoch 21/45 | Train: 2.0055 | Val: 3.1663 | F1 (Fused): 0.4069 | F1 (Joint): 0.3974 | Alpha: 0.40 | LR: 6.55e-04 | Time: 27.2s 
+Epoch 22/45 | Train: 1.9086 | Val: 3.2102 | F1 (Fused): 0.4118 | F1 (Joint): 0.4070 | Alpha: 0.50 | LR: 6.17e-04 | Time: 27.2s 🌟 BEST
+Epoch 23/45 | Train: 1.7785 | Val: 3.2114 | F1 (Fused): 0.4224 | F1 (Joint): 0.4116 | Alpha: 0.50 | LR: 5.78e-04 | Time: 27.2s 🌟 BEST
+Epoch 24/45 | Train: 1.6777 | Val: 3.4712 | F1 (Fused): 0.4111 | F1 (Joint): 0.4111 | Alpha: 0.00 | LR: 5.39e-04 | Time: 27.1s 
+Epoch 25/45 | Train: 1.5856 | Val: 3.2522 | F1 (Fused): 0.4395 | F1 (Joint): 0.4253 | Alpha: 0.50 | LR: 5.00e-04 | Time: 27.1s 🌟 BEST
+Epoch 26/45 | Train: 1.4704 | Val: 3.2541 | F1 (Fused): 0.4368 | F1 (Joint): 0.4226 | Alpha: 0.30 | LR: 4.61e-04 | Time: 27.1s 
+Epoch 27/45 | Train: 1.3884 | Val: 3.5262 | F1 (Fused): 0.4250 | F1 (Joint): 0.4150 | Alpha: 0.30 | LR: 4.22e-04 | Time: 27.2s 
+Epoch 28/45 | Train: 1.3050 | Val: 3.4211 | F1 (Fused): 0.4368 | F1 (Joint): 0.4258 | Alpha: 0.30 | LR: 3.83e-04 | Time: 27.2s 
+Epoch 29/45 | Train: 1.2289 | Val: 3.4104 | F1 (Fused): 0.4485 | F1 (Joint): 0.4483 | Alpha: 0.10 | LR: 3.45e-04 | Time: 27.0s 🌟 BEST
+Epoch 30/45 | Train: 1.1604 | Val: 3.4332 | F1 (Fused): 0.4440 | F1 (Joint): 0.4256 | Alpha: 0.30 | LR: 3.09e-04 | Time: 27.4s 
+Epoch 31/45 | Train: 1.0861 | Val: 3.5670 | F1 (Fused): 0.4540 | F1 (Joint): 0.4446 | Alpha: 0.40 | LR: 2.73e-04 | Time: 27.2s 🌟 BEST
+Epoch 32/45 | Train: 1.0342 | Val: 3.4199 | F1 (Fused): 0.4574 | F1 (Joint): 0.4574 | Alpha: 0.00 | LR: 2.39e-04 | Time: 27.3s 🌟 BEST
+Epoch 33/45 | Train: 0.9667 | Val: 3.5966 | F1 (Fused): 0.4546 | F1 (Joint): 0.4490 | Alpha: 0.20 | LR: 2.06e-04 | Time: 27.1s 
+Epoch 34/45 | Train: 0.9288 | Val: 3.4696 | F1 (Fused): 0.4564 | F1 (Joint): 0.4468 | Alpha: 0.50 | LR: 1.75e-04 | Time: 27.2s 
+Epoch 35/45 | Train: 0.8792 | Val: 3.5292 | F1 (Fused): 0.4455 | F1 (Joint): 0.4438 | Alpha: 0.40 | LR: 1.46e-04 | Time: 27.1s 
+Epoch 36/45 | Train: 0.8501 | Val: 3.5061 | F1 (Fused): 0.4581 | F1 (Joint): 0.4567 | Alpha: 0.30 | LR: 1.20e-04 | Time: 27.2s 🌟 BEST
+Epoch 37/45 | Train: 0.8403 | Val: 3.5470 | F1 (Fused): 0.4600 | F1 (Joint): 0.4579 | Alpha: 0.10 | LR: 9.55e-05 | Time: 27.1s 🌟 BEST
+Epoch 38/45 | Train: 0.8131 | Val: 3.5413 | F1 (Fused): 0.4554 | F1 (Joint): 0.4460 | Alpha: 0.60 | LR: 7.37e-05 | Time: 27.6s 
+Epoch 39/45 | Train: 0.8003 | Val: 3.5609 | F1 (Fused): 0.4449 | F1 (Joint): 0.4437 | Alpha: 0.40 | LR: 5.45e-05 | Time: 27.1s 
+Epoch 40/45 | Train: 0.7745 | Val: 3.5182 | F1 (Fused): 0.4638 | F1 (Joint): 0.4548 | Alpha: 0.30 | LR: 3.81e-05 | Time: 27.2s 🌟 BEST
+Epoch 41/45 | Train: 0.7609 | Val: 3.5562 | F1 (Fused): 0.4564 | F1 (Joint): 0.4502 | Alpha: 0.50 | LR: 2.45e-05 | Time: 27.4s 
+Epoch 42/45 | Train: 0.7538 | Val: 3.5542 | F1 (Fused): 0.4633 | F1 (Joint): 0.4564 | Alpha: 0.40 | LR: 1.38e-05 | Time: 27.6s 
+Epoch 43/45 | Train: 0.7478 | Val: 3.5659 | F1 (Fused): 0.4599 | F1 (Joint): 0.4521 | Alpha: 0.40 | LR: 6.16e-06 | Time: 27.3s 
+Epoch 44/45 | Train: 0.7467 | Val: 3.5734 | F1 (Fused): 0.4551 | F1 (Joint): 0.4520 | Alpha: 0.40 | LR: 1.54e-06 | Time: 27.3s 
+Epoch 45/45 | Train: 0.7391 | Val: 3.5279 | F1 (Fused): 0.4663 | F1 (Joint): 0.4611 | Alpha: 0.40 | LR: 1.00e-06 | Time: 28.1s 🌟 BEST
+[*] Fold 3 Finished. Best Val Macro-F1: 0.4663 (Optimal Alpha: 0.40)
+
+================================ FOLD 4 / 5 ================================
+Epoch 01/45 | Train: 4.4914 | Val: 4.2721 | F1 (Fused): 0.1622 | F1 (Joint): 0.1475 | Alpha: 0.60 | LR: 4.00e-04 | Time: 27.3s 🌟 BEST
+Epoch 02/45 | Train: 4.2226 | Val: 4.1590 | F1 (Fused): 0.1884 | F1 (Joint): 0.1827 | Alpha: 0.30 | LR: 6.00e-04 | Time: 27.6s 🌟 BEST
+Epoch 03/45 | Train: 4.0598 | Val: 4.0882 | F1 (Fused): 0.2156 | F1 (Joint): 0.2070 | Alpha: 0.60 | LR: 8.00e-04 | Time: 27.7s 🌟 BEST
+Epoch 04/45 | Train: 3.9309 | Val: 3.9197 | F1 (Fused): 0.2087 | F1 (Joint): 0.2065 | Alpha: 0.10 | LR: 1.00e-03 | Time: 27.2s 
+Epoch 05/45 | Train: 3.8297 | Val: 3.9455 | F1 (Fused): 0.2361 | F1 (Joint): 0.2280 | Alpha: 0.60 | LR: 1.00e-03 | Time: 27.2s 🌟 BEST
+Epoch 06/45 | Train: 3.6852 | Val: 3.6036 | F1 (Fused): 0.2839 | F1 (Joint): 0.2691 | Alpha: 0.60 | LR: 9.98e-04 | Time: 27.1s 🌟 BEST
+Epoch 07/45 | Train: 3.5503 | Val: 3.5306 | F1 (Fused): 0.3239 | F1 (Joint): 0.3087 | Alpha: 0.50 | LR: 9.94e-04 | Time: 28.8s 🌟 BEST
+Epoch 08/45 | Train: 3.4246 | Val: 3.4271 | F1 (Fused): 0.3235 | F1 (Joint): 0.3089 | Alpha: 0.50 | LR: 9.86e-04 | Time: 27.2s 
+Epoch 09/45 | Train: 3.3243 | Val: 3.5283 | F1 (Fused): 0.2914 | F1 (Joint): 0.2906 | Alpha: 0.10 | LR: 9.76e-04 | Time: 27.3s 
+Epoch 10/45 | Train: 3.1877 | Val: 3.3792 | F1 (Fused): 0.3381 | F1 (Joint): 0.3360 | Alpha: 0.20 | LR: 9.62e-04 | Time: 27.4s 🌟 BEST
+Epoch 11/45 | Train: 3.0930 | Val: 3.2776 | F1 (Fused): 0.3561 | F1 (Joint): 0.3461 | Alpha: 0.50 | LR: 9.46e-04 | Time: 27.9s 🌟 BEST
+Epoch 12/45 | Train: 2.9643 | Val: 3.2791 | F1 (Fused): 0.3498 | F1 (Joint): 0.3352 | Alpha: 0.40 | LR: 9.26e-04 | Time: 27.2s 
+Epoch 13/45 | Train: 2.8871 | Val: 3.3133 | F1 (Fused): 0.3550 | F1 (Joint): 0.3342 | Alpha: 0.60 | LR: 9.05e-04 | Time: 27.1s 
+Epoch 14/45 | Train: 2.8041 | Val: 3.1382 | F1 (Fused): 0.3891 | F1 (Joint): 0.3623 | Alpha: 0.60 | LR: 8.80e-04 | Time: 27.3s 🌟 BEST
+Epoch 15/45 | Train: 2.6888 | Val: 3.1147 | F1 (Fused): 0.4018 | F1 (Joint): 0.3864 | Alpha: 0.60 | LR: 8.54e-04 | Time: 28.6s 🌟 BEST
+Epoch 16/45 | Train: 2.5845 | Val: 3.3514 | F1 (Fused): 0.3734 | F1 (Joint): 0.3566 | Alpha: 0.40 | LR: 8.25e-04 | Time: 27.3s 
+Epoch 17/45 | Train: 2.4637 | Val: 3.1684 | F1 (Fused): 0.3801 | F1 (Joint): 0.3738 | Alpha: 0.10 | LR: 7.94e-04 | Time: 27.1s 
+Epoch 18/45 | Train: 2.3964 | Val: 3.1102 | F1 (Fused): 0.4157 | F1 (Joint): 0.3993 | Alpha: 0.60 | LR: 7.61e-04 | Time: 27.4s 🌟 BEST
+Epoch 19/45 | Train: 2.2620 | Val: 3.0272 | F1 (Fused): 0.4366 | F1 (Joint): 0.4075 | Alpha: 0.60 | LR: 7.27e-04 | Time: 27.8s 🌟 BEST
+Epoch 20/45 | Train: 2.1603 | Val: 3.0636 | F1 (Fused): 0.4095 | F1 (Joint): 0.3958 | Alpha: 0.60 | LR: 6.91e-04 | Time: 30.2s 
+Epoch 21/45 | Train: 2.0259 | Val: 2.9953 | F1 (Fused): 0.4439 | F1 (Joint): 0.4194 | Alpha: 0.40 | LR: 6.55e-04 | Time: 28.8s 🌟 BEST
+Epoch 22/45 | Train: 1.9145 | Val: 3.2245 | F1 (Fused): 0.4093 | F1 (Joint): 0.3980 | Alpha: 0.40 | LR: 6.17e-04 | Time: 29.7s 
+Epoch 23/45 | Train: 1.8178 | Val: 3.2201 | F1 (Fused): 0.4258 | F1 (Joint): 0.4101 | Alpha: 0.50 | LR: 5.78e-04 | Time: 27.4s 
+Epoch 24/45 | Train: 1.7408 | Val: 3.1858 | F1 (Fused): 0.4418 | F1 (Joint): 0.4323 | Alpha: 0.60 | LR: 5.39e-04 | Time: 27.3s 
+Epoch 25/45 | Train: 1.6163 | Val: 3.2303 | F1 (Fused): 0.4210 | F1 (Joint): 0.4099 | Alpha: 0.50 | LR: 5.00e-04 | Time: 27.2s 
+Epoch 26/45 | Train: 1.5480 | Val: 3.3273 | F1 (Fused): 0.4287 | F1 (Joint): 0.4211 | Alpha: 0.20 | LR: 4.61e-04 | Time: 27.8s 
+Epoch 27/45 | Train: 1.4335 | Val: 3.2648 | F1 (Fused): 0.4452 | F1 (Joint): 0.4286 | Alpha: 0.50 | LR: 4.22e-04 | Time: 27.5s 🌟 BEST
+Epoch 28/45 | Train: 1.3498 | Val: 3.4871 | F1 (Fused): 0.4393 | F1 (Joint): 0.4221 | Alpha: 0.60 | LR: 3.83e-04 | Time: 27.2s 
+Epoch 29/45 | Train: 1.2530 | Val: 3.2332 | F1 (Fused): 0.4456 | F1 (Joint): 0.4404 | Alpha: 0.60 | LR: 3.45e-04 | Time: 27.2s 🌟 BEST
+Epoch 30/45 | Train: 1.1903 | Val: 3.3115 | F1 (Fused): 0.4582 | F1 (Joint): 0.4427 | Alpha: 0.50 | LR: 3.09e-04 | Time: 27.9s 🌟 BEST
+Epoch 31/45 | Train: 1.1337 | Val: 3.2962 | F1 (Fused): 0.4594 | F1 (Joint): 0.4462 | Alpha: 0.60 | LR: 2.73e-04 | Time: 27.4s 🌟 BEST
+Epoch 32/45 | Train: 1.0409 | Val: 3.3616 | F1 (Fused): 0.4574 | F1 (Joint): 0.4532 | Alpha: 0.50 | LR: 2.39e-04 | Time: 27.3s 
+Epoch 33/45 | Train: 1.0181 | Val: 3.4706 | F1 (Fused): 0.4485 | F1 (Joint): 0.4351 | Alpha: 0.50 | LR: 2.06e-04 | Time: 27.3s 
+Epoch 34/45 | Train: 0.9710 | Val: 3.4003 | F1 (Fused): 0.4558 | F1 (Joint): 0.4518 | Alpha: 0.10 | LR: 1.75e-04 | Time: 28.8s 
+Epoch 35/45 | Train: 0.9389 | Val: 3.4823 | F1 (Fused): 0.4538 | F1 (Joint): 0.4475 | Alpha: 0.40 | LR: 1.46e-04 | Time: 27.3s 
+Epoch 36/45 | Train: 0.8926 | Val: 3.4268 | F1 (Fused): 0.4594 | F1 (Joint): 0.4419 | Alpha: 0.40 | LR: 1.20e-04 | Time: 27.3s 
+Epoch 37/45 | Train: 0.8689 | Val: 3.4268 | F1 (Fused): 0.4705 | F1 (Joint): 0.4584 | Alpha: 0.30 | LR: 9.55e-05 | Time: 27.4s 🌟 BEST
+Epoch 38/45 | Train: 0.8224 | Val: 3.4481 | F1 (Fused): 0.4641 | F1 (Joint): 0.4530 | Alpha: 0.60 | LR: 7.37e-05 | Time: 27.9s 
+Epoch 39/45 | Train: 0.8172 | Val: 3.4639 | F1 (Fused): 0.4652 | F1 (Joint): 0.4477 | Alpha: 0.30 | LR: 5.45e-05 | Time: 27.5s 
+Epoch 40/45 | Train: 0.8011 | Val: 3.4699 | F1 (Fused): 0.4658 | F1 (Joint): 0.4594 | Alpha: 0.50 | LR: 3.81e-05 | Time: 27.2s 
+Epoch 41/45 | Train: 0.7787 | Val: 3.4763 | F1 (Fused): 0.4739 | F1 (Joint): 0.4582 | Alpha: 0.50 | LR: 2.45e-05 | Time: 27.2s 🌟 BEST
+Epoch 42/45 | Train: 0.7826 | Val: 3.4594 | F1 (Fused): 0.4685 | F1 (Joint): 0.4564 | Alpha: 0.50 | LR: 1.38e-05 | Time: 27.8s 
+Epoch 43/45 | Train: 0.7701 | Val: 3.4739 | F1 (Fused): 0.4665 | F1 (Joint): 0.4588 | Alpha: 0.60 | LR: 6.16e-06 | Time: 27.8s 
+Epoch 44/45 | Train: 0.7721 | Val: 3.4633 | F1 (Fused): 0.4646 | F1 (Joint): 0.4549 | Alpha: 0.60 | LR: 1.54e-06 | Time: 27.1s 
+Epoch 45/45 | Train: 0.7722 | Val: 3.4882 | F1 (Fused): 0.4684 | F1 (Joint): 0.4588 | Alpha: 0.20 | LR: 1.00e-06 | Time: 27.3s 
+[*] Fold 4 Finished. Best Val Macro-F1: 0.4739 (Optimal Alpha: 0.50)
+
+================================ FOLD 5 / 5 ================================
+Epoch 01/45 | Train: 4.4836 | Val: 4.2651 | F1 (Fused): 0.1733 | F1 (Joint): 0.1499 | Alpha: 0.50 | LR: 4.00e-04 | Time: 28.2s 🌟 BEST
+Epoch 02/45 | Train: 4.2130 | Val: 4.1049 | F1 (Fused): 0.1787 | F1 (Joint): 0.1621 | Alpha: 0.60 | LR: 6.00e-04 | Time: 27.1s 🌟 BEST
+Epoch 03/45 | Train: 4.0572 | Val: 3.9868 | F1 (Fused): 0.2147 | F1 (Joint): 0.2143 | Alpha: 0.50 | LR: 8.00e-04 | Time: 27.4s 🌟 BEST
+Epoch 04/45 | Train: 3.9343 | Val: 3.8392 | F1 (Fused): 0.2398 | F1 (Joint): 0.2340 | Alpha: 0.60 | LR: 1.00e-03 | Time: 28.1s 🌟 BEST
+Epoch 05/45 | Train: 3.8008 | Val: 3.8587 | F1 (Fused): 0.2495 | F1 (Joint): 0.2407 | Alpha: 0.60 | LR: 1.00e-03 | Time: 27.3s 🌟 BEST
+Epoch 06/45 | Train: 3.6656 | Val: 3.6268 | F1 (Fused): 0.2750 | F1 (Joint): 0.2405 | Alpha: 0.60 | LR: 9.98e-04 | Time: 27.3s 🌟 BEST
+Epoch 07/45 | Train: 3.5304 | Val: 3.8382 | F1 (Fused): 0.2650 | F1 (Joint): 0.2526 | Alpha: 0.30 | LR: 9.94e-04 | Time: 27.2s 
+Epoch 08/45 | Train: 3.4183 | Val: 3.4763 | F1 (Fused): 0.3175 | F1 (Joint): 0.3167 | Alpha: 0.20 | LR: 9.86e-04 | Time: 27.2s 🌟 BEST
+Epoch 09/45 | Train: 3.3003 | Val: 3.5004 | F1 (Fused): 0.3189 | F1 (Joint): 0.3036 | Alpha: 0.50 | LR: 9.76e-04 | Time: 27.3s 🌟 BEST
+Epoch 10/45 | Train: 3.1954 | Val: 3.4637 | F1 (Fused): 0.3173 | F1 (Joint): 0.3061 | Alpha: 0.60 | LR: 9.62e-04 | Time: 27.3s 
+Epoch 11/45 | Train: 3.0819 | Val: 3.3226 | F1 (Fused): 0.3561 | F1 (Joint): 0.3247 | Alpha: 0.60 | LR: 9.46e-04 | Time: 27.2s 🌟 BEST
+Epoch 12/45 | Train: 2.9654 | Val: 3.4698 | F1 (Fused): 0.3276 | F1 (Joint): 0.3082 | Alpha: 0.50 | LR: 9.26e-04 | Time: 27.3s 
+Epoch 13/45 | Train: 2.8446 | Val: 3.2770 | F1 (Fused): 0.3546 | F1 (Joint): 0.3471 | Alpha: 0.60 | LR: 9.05e-04 | Time: 27.2s 
+Epoch 14/45 | Train: 2.7574 | Val: 3.2782 | F1 (Fused): 0.3551 | F1 (Joint): 0.3374 | Alpha: 0.50 | LR: 8.80e-04 | Time: 27.2s 
+Epoch 15/45 | Train: 2.6465 | Val: 3.1614 | F1 (Fused): 0.3797 | F1 (Joint): 0.3674 | Alpha: 0.30 | LR: 8.54e-04 | Time: 27.2s 🌟 BEST
+Epoch 16/45 | Train: 2.5599 | Val: 3.2257 | F1 (Fused): 0.3745 | F1 (Joint): 0.3641 | Alpha: 0.40 | LR: 8.25e-04 | Time: 27.2s 
+Epoch 17/45 | Train: 2.4522 | Val: 3.2686 | F1 (Fused): 0.3786 | F1 (Joint): 0.3612 | Alpha: 0.60 | LR: 7.94e-04 | Time: 27.3s 
+Epoch 18/45 | Train: 2.3743 | Val: 3.3177 | F1 (Fused): 0.3636 | F1 (Joint): 0.3562 | Alpha: 0.50 | LR: 7.61e-04 | Time: 27.1s 
+Epoch 19/45 | Train: 2.2488 | Val: 3.0776 | F1 (Fused): 0.3998 | F1 (Joint): 0.3850 | Alpha: 0.60 | LR: 7.27e-04 | Time: 27.3s 🌟 BEST
+Epoch 20/45 | Train: 2.1346 | Val: 3.1050 | F1 (Fused): 0.4058 | F1 (Joint): 0.4058 | Alpha: 0.20 | LR: 6.91e-04 | Time: 27.3s 🌟 BEST
+Epoch 21/45 | Train: 2.0048 | Val: 3.5461 | F1 (Fused): 0.3653 | F1 (Joint): 0.3653 | Alpha: 0.00 | LR: 6.55e-04 | Time: 27.2s 
+Epoch 22/45 | Train: 1.9116 | Val: 3.2615 | F1 (Fused): 0.4023 | F1 (Joint): 0.3928 | Alpha: 0.60 | LR: 6.17e-04 | Time: 27.3s 
+Epoch 23/45 | Train: 1.8163 | Val: 3.0769 | F1 (Fused): 0.4189 | F1 (Joint): 0.4048 | Alpha: 0.50 | LR: 5.78e-04 | Time: 27.2s 🌟 BEST
+Epoch 24/45 | Train: 1.6911 | Val: 3.3001 | F1 (Fused): 0.4036 | F1 (Joint): 0.3839 | Alpha: 0.60 | LR: 5.39e-04 | Time: 27.3s 
+Epoch 25/45 | Train: 1.6228 | Val: 3.4120 | F1 (Fused): 0.4023 | F1 (Joint): 0.3923 | Alpha: 0.60 | LR: 5.00e-04 | Time: 27.3s 
+Epoch 26/45 | Train: 1.4945 | Val: 3.2777 | F1 (Fused): 0.4099 | F1 (Joint): 0.3963 | Alpha: 0.40 | LR: 4.61e-04 | Time: 27.1s 
+Epoch 27/45 | Train: 1.4319 | Val: 3.3040 | F1 (Fused): 0.4238 | F1 (Joint): 0.4230 | Alpha: 0.10 | LR: 4.22e-04 | Time: 27.3s 🌟 BEST
+Epoch 28/45 | Train: 1.3437 | Val: 3.3332 | F1 (Fused): 0.4208 | F1 (Joint): 0.4013 | Alpha: 0.50 | LR: 3.83e-04 | Time: 27.4s 
+Epoch 29/45 | Train: 1.2608 | Val: 3.6281 | F1 (Fused): 0.4117 | F1 (Joint): 0.3952 | Alpha: 0.50 | LR: 3.45e-04 | Time: 27.4s 
+Epoch 30/45 | Train: 1.1934 | Val: 3.5689 | F1 (Fused): 0.4160 | F1 (Joint): 0.4112 | Alpha: 0.30 | LR: 3.09e-04 | Time: 27.4s 
+Epoch 31/45 | Train: 1.1185 | Val: 3.5019 | F1 (Fused): 0.4300 | F1 (Joint): 0.4147 | Alpha: 0.60 | LR: 2.73e-04 | Time: 27.3s 🌟 BEST
+Epoch 32/45 | Train: 1.0597 | Val: 3.6082 | F1 (Fused): 0.4303 | F1 (Joint): 0.4210 | Alpha: 0.40 | LR: 2.39e-04 | Time: 27.3s 🌟 BEST
+Epoch 33/45 | Train: 1.0089 | Val: 3.5093 | F1 (Fused): 0.4356 | F1 (Joint): 0.4165 | Alpha: 0.50 | LR: 2.06e-04 | Time: 27.3s 🌟 BEST
+Epoch 34/45 | Train: 0.9436 | Val: 3.6141 | F1 (Fused): 0.4247 | F1 (Joint): 0.4233 | Alpha: 0.60 | LR: 1.75e-04 | Time: 27.4s 
+Epoch 35/45 | Train: 0.9124 | Val: 3.5349 | F1 (Fused): 0.4365 | F1 (Joint): 0.4268 | Alpha: 0.50 | LR: 1.46e-04 | Time: 27.3s 🌟 BEST
+Epoch 36/45 | Train: 0.8895 | Val: 3.6056 | F1 (Fused): 0.4295 | F1 (Joint): 0.4148 | Alpha: 0.40 | LR: 1.20e-04 | Time: 27.3s 
+Epoch 37/45 | Train: 0.8507 | Val: 3.6137 | F1 (Fused): 0.4330 | F1 (Joint): 0.4266 | Alpha: 0.20 | LR: 9.55e-05 | Time: 27.2s 
+Epoch 38/45 | Train: 0.8408 | Val: 3.6122 | F1 (Fused): 0.4329 | F1 (Joint): 0.4247 | Alpha: 0.60 | LR: 7.37e-05 | Time: 27.3s 
+Epoch 39/45 | Train: 0.8221 | Val: 3.6390 | F1 (Fused): 0.4396 | F1 (Joint): 0.4285 | Alpha: 0.40 | LR: 5.45e-05 | Time: 27.4s 🌟 BEST
+Epoch 40/45 | Train: 0.8073 | Val: 3.6697 | F1 (Fused): 0.4360 | F1 (Joint): 0.4253 | Alpha: 0.60 | LR: 3.81e-05 | Time: 27.4s 
+Epoch 41/45 | Train: 0.7764 | Val: 3.6721 | F1 (Fused): 0.4345 | F1 (Joint): 0.4225 | Alpha: 0.60 | LR: 2.45e-05 | Time: 27.2s 
+Epoch 42/45 | Train: 0.7748 | Val: 3.6576 | F1 (Fused): 0.4426 | F1 (Joint): 0.4320 | Alpha: 0.60 | LR: 1.38e-05 | Time: 27.5s 🌟 BEST
+Epoch 43/45 | Train: 0.7866 | Val: 3.6705 | F1 (Fused): 0.4369 | F1 (Joint): 0.4211 | Alpha: 0.60 | LR: 6.16e-06 | Time: 27.3s 
+Epoch 44/45 | Train: 0.7622 | Val: 3.6778 | F1 (Fused): 0.4416 | F1 (Joint): 0.4230 | Alpha: 0.60 | LR: 1.54e-06 | Time: 27.3s 
+Epoch 45/45 | Train: 0.7649 | Val: 3.6816 | F1 (Fused): 0.4422 | F1 (Joint): 0.4275 | Alpha: 0.60 | LR: 1.00e-06 | Time: 27.3s 
+[*] Fold 5 Finished. Best Val Macro-F1: 0.4426 (Optimal Alpha: 0.60)
+8. Out-of-Fold (OOF) Evaluation & Diagnostic Visualizations
+# 1. Plot Training History for all folds
+fig, axes = plt.subplots(1, 2, figsize=(16, 5))
+for f, hist in fold_histories.items():
+    axes[0].plot(hist['train_loss'], label=f'Fold {f+1} Train', linestyle='--')
+    axes[0].plot(hist['val_loss'], label=f'Fold {f+1} Val')
+    axes[1].plot(hist['val_f1_fused'], label=f'Fold {f+1} Fused F1')
+axes[0].set_title('Cross-Entropy Loss vs Epochs')
+axes[0].set_xlabel('Epoch')
+axes[0].set_ylabel('Loss')
+axes[0].legend()
+axes[0].grid(True)
+
+axes[1].set_title('Validation Macro-F1 vs Epochs')
+axes[1].set_xlabel('Epoch')
+axes[1].set_ylabel('Macro F1')
+axes[1].axhline(y=0.59, color='r', linestyle=':', label='Target 0.59 Leaderboard Threshold')
+axes[1].legend()
+axes[1].grid(True)
+plt.tight_layout()
+plt.show()
+
+# 2. Overall OOF Score
+evaluated_mask = train_df['fold'].isin(CFG.folds_to_train)
+ground_truth = train_df.loc[evaluated_mask, 'label'].values
+oof_preds = oof_predictions[evaluated_mask]
+
+overall_oof_f1 = f1_score(ground_truth, oof_preds, average='macro')
+print(f"\n{'='*70}")
+print(f" OVERALL OUT-OF-FOLD (OOF) MACRO-F1: {overall_oof_f1:.4f}")
+print(f"{'='*70}")
+for i, s in enumerate(fold_best_f1s):
+    print(f"  - Fold {CFG.folds_to_train[i]+1} Best F1: {s:.4f} (Optimal Alpha: {fold_best_alphas[i]:.2f})")
+
+# 3. Detailed Classification Report
+print("\nClassification Report:")
+print(classification_report(
+    ground_truth,
+    oof_preds,
+    target_names=classes_df['class_name'].tolist(),
+    digits=4
+))
+
+# 4. Confusion Matrix Heatmap
+cm = confusion_matrix(ground_truth, oof_preds)
+plt.figure(figsize=(14, 12))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+            xticklabels=classes_df['class_name'],
+            yticklabels=classes_df['class_name'])
+plt.title(f'Out-of-Fold Confusion Matrix (Macro-F1: {overall_oof_f1:.4f})')
+plt.xlabel('Predicted Class')
+plt.ylabel('Ground Truth Class')
+plt.xticks(rotation=90)
+plt.yticks(rotation=0)
+plt.tight_layout()
+plt.show()
+
+======================================================================
+ OVERALL OUT-OF-FOLD (OOF) MACRO-F1: 0.4624
+======================================================================
+  - Fold 1 Best F1: 0.4552 (Optimal Alpha: 0.40)
+  - Fold 2 Best F1: 0.4716 (Optimal Alpha: 0.60)
+  - Fold 3 Best F1: 0.4663 (Optimal Alpha: 0.40)
+  - Fold 4 Best F1: 0.4739 (Optimal Alpha: 0.50)
+  - Fold 5 Best F1: 0.4426 (Optimal Alpha: 0.60)
+
+Classification Report:
+                          precision    recall  f1-score   support
+
+            glass_defect     0.4317    0.4309    0.4313       499
+         glass_no_defect     0.4453    0.3925    0.4172       456
+           rubber_defect     0.4176    0.4055    0.4114       550
+        rubber_no_defect     0.2978    0.2934    0.2956       467
+     hard_plastic_defect     0.4649    0.4680    0.4664       609
+  hard_plastic_no_defect     0.3529    0.3429    0.3478       420
+      wood_coated_defect     0.4547    0.4201    0.4367       538
+   wood_coated_no_defect     0.4567    0.4789    0.4676       474
+    wood_uncoated_defect     0.5588    0.5588    0.5588       621
+ wood_uncoated_no_defect     0.4639    0.5090    0.4854       442
+            cable_defect     0.5078    0.5253    0.5164       495
+         cable_no_defect     0.5333    0.5714    0.5517       532
+        cardboard_defect     0.6422    0.6855    0.6631       550
+     cardboard_no_defect     0.6030    0.6146    0.6088       519
+     metal_coated_defect     0.3965    0.3451    0.3690       455
+  metal_coated_no_defect     0.3595    0.3922    0.3752       385
+   metal_uncoated_defect     0.3644    0.3621    0.3633       486
+metal_uncoated_no_defect     0.3589    0.3432    0.3509       437
+          textile_defect     0.5606    0.5062    0.5320       484
+       textile_no_defect     0.5712    0.6319    0.6000       489
+
+                accuracy                         0.4699      9908
+               macro avg     0.4621    0.4639    0.4624      9908
+            weighted avg     0.4680    0.4699    0.4684      9908
+
+
+9. Final Submission Generation & Strict Integrity Verification
+We generate submission.csv by taking the argmax over the fold-averaged, TTA-augmented fused probability matrix.
+
+final_test_preds = np.argmax(test_accum_probs, axis=-1)
+
+submission = pd.DataFrame({
+    'id': test_df['id'],
+    'label': final_test_preds
+})
+sub_file = "submission.csv"
+submission.to_csv(sub_file, index=False)
+print(f"[*] Submission successfully saved to: {sub_file}\n")
+
+print(f"{'='*70}")
+print("SUBMISSION INTEGRITY VERIFICATION RECORD")
+print(f"{'='*70}")
+print(f"- Total rows:            {len(submission)} (Required: {len(test_df)})")
+print(f"- Column names:          {list(submission.columns)} (Required: ['id', 'label'])")
+print(f"- Null/NaN count:        {submission.isnull().sum().to_dict()}")
+print(f"- Label range:           [{submission['label'].min()}, {submission['label'].max()}] (Required: [0, 19])")
+print(f"- Unique predicted:      {submission['label'].nunique()} / 20 classes")
+
+assert len(submission) == len(test_df), f"Row count error: {len(submission)} != {len(test_df)}"
+assert list(submission.columns) == ['id', 'label'], "Columns mismatch!"
+assert not submission.isnull().any().any(), "Submission contains null values!"
+assert (submission['label'] >= 0).all() and (submission['label'] <= 19).all(), "Predictions out of range!"
+assert (submission['id'].values == test_df['id'].values).all(), "Test IDs mismatch!"
+
+print("\n[✓] ALL STRICT SUBMISSION INTEGRITY CHECKS PASSED!")
+print("\nFirst 10 submission rows:")
+display(submission.head(10))
+[*] Submission successfully saved to: submission.csv
+
+======================================================================
+SUBMISSION INTEGRITY VERIFICATION RECORD
+======================================================================
+- Total rows:            3325 (Required: 3325)
+- Column names:          ['id', 'label'] (Required: ['id', 'label'])
+- Null/NaN count:        {'id': 0, 'label': 0}
+- Label range:           [0, 19] (Required: [0, 19])
+- Unique predicted:      20 / 20 classes
+
+[✓] ALL STRICT SUBMISSION INTEGRITY CHECKS PASSED!
+
+First 10 submission rows:
+id	label
+0	test_00001	0
+1	test_00002	1
+2	test_00003	19
+3	test_00004	14
+4	test_00005	9
+5	test_00006	11
+6	test_00007	2
+7	test_00008	3
+8	test_00009	13
+9	test_00010	2
+Test Set Predicted Class Distribution
+Let's verify that the test predictions are well-distributed across all 20 classes without mode collapse.
+
+plt.figure(figsize=(14, 4))
+sns.countplot(data=submission, x='label', palette='magma')
+plt.title('Test Set Predicted Class Distribution')
+plt.xlabel('Predicted Label')
+plt.ylabel('Frequency')
+plt.grid(axis='y', linestyle='--', alpha=0.7)
+plt.show()
+/tmp/ipykernel_23/3684877008.py:2: FutureWarning: 
+
+Passing `palette` without assigning `hue` is deprecated and will be removed in v0.14.0. Assign the `x` variable to `hue` and set `legend=False` for the same effect.
+
+  sns.countplot(data=submission, x='label', palette='magma')
