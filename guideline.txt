@@ -1,0 +1,69 @@
+Overview
+In this competition, you will build an image classification model that identifies the material of a surface and whether that surface is damaged. Tasks of this kind are common in quality control and maintenance, where both questions must be answered from a single image.
+Each image shows a close-up of a surface. Your model must assign every image to one of the total classes. Each class combines two things:
+Material: one of total materials.
+Condition: defect or no defect.
+Some defects are large and easy to see. Others are very small, such as a thin scratch or a small spot. Your model must recognise the material and also detect small changes on the surface.
+You must design and train your model yourself. See Rules and constraints below.
+Rules and constraints
+Your work must follow all of the constraints below. Notebooks will be checked. Breaking any of these rules may lead to disqualification from the competition and loss of marks for NPPE1.
+No pretrained models or weights. All networks must be initialised from scratch and trained only on the competition data. Do not load pretrained weights in any form, for example torchvision.models with weights, timm or Hugging Face models with pretrained weights, or any .pth, .pt, .ckpt or .h5 weight file.
+No external data. Use only the files on the competition Data tab. Do not attach any other dataset to your notebook.
+Individual work. NPPE1 is an individual assessment. Do not form teams, and do not share code or predictions with other students.
+No manual labelling. Do not label or classify test images by hand. All predictions must come from your model.
+Dataset description
+The competition Data tab contains these files and folders:
+File or folder
+Contents
+train/
+Training images, named <id>.jpg (for example train_00001.jpg)
+test/
+Test images, named <id>.jpg (for example test_00001.jpg)
+train.csv
+Columns id, label: the class of every training image
+test.csv
+Column id: the test images you must predict
+classes.csv
+Columns label, class_name, material, condition: what each label means
+sample_submission.csv
+A submission file in the correct format
+
+All images are RGB (3 channels), in JPEG format.
+Evaluation
+Submissions are evaluated using the macro-averaged F1 score.
+Submission file
+Your submission must be a CSV file with a header row and exactly two columns:
+id: the test image id, exactly as given in test.csv (for example test_00001).
+label: your predicted class, a whole number from 0 to 19.
+
+
+id,label
+test_00001,4
+test_00002,13
+test_00003,7
+Include every id from test.csv exactly once, in any order.
+A submission with a missing id, a repeated id or a label outside the range is rejected with an error message and receives no score.
+sample_submission.csv on the Data tab is already in the correct format. Use it to check your file before submitting.
+You can make at most 5 submissions per day.
+Expected training time and planning
+Training a model from scratch takes time, so do not wait until the last days to start. Make your first submission early and improve on it.
+Approximate time for one training run on a Kaggle GPU:
+Model
+Approximate time per run
+Small CNN (3–5 convolution blocks), 20–30 epochs
+5–15 minutes
+ResNet-18-style network trained from scratch, 40–60 epochs
+30–60 minutes
+Deeper network, larger input size or heavy augmentation
+1–3 hours
+CPU only (no GPU)
+many times slower; not practical for full training
+
+These are estimates. Actual time depends on your code, batch size, data loading and the GPU assigned to your session. Kaggle limits the number of GPU hours per week and the length of a single session. Check the limits shown in your notebook settings before planning long runs.
+Recommended plan:
+Check your pipeline first. Train for 1–2 epochs on a small subset of the training data to confirm the code runs end to end.
+Submit early. Make your first submission within the first few hours, even from a simple model. This confirms that your submission file is valid.
+Improve step by step. Change one thing at a time (model, augmentation, learning rate) and compare the results on a validation split you keep aside from the training data.
+Save checkpoints. Save model weights to the notebook output during training, so a session timeout does not lose your work.
+Do not leave submissions for the last day. You can make only 5 submissions per day, and GPU time is limited.
+
